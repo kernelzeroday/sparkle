@@ -78,7 +78,9 @@ matches exactly one, and the reply is marked `✎ let go`.
 The notes still in force reach her once, with the system prompt, when a conversation opens, framed
 as background she need not mention or tend to. They are not refreshed mid-conversation, which keeps
 server prompt caches valid, and they are capped at about 2,000 tokens, newest first. `/journal` shows the notes,
-`/journal clear` empties it, and `journal = false` in the config turns it off. One-shot prompts and
+`/journal clear` empties it, and `/journal off` and `/journal on` switch it for the chat you are
+in (her notes leave or rejoin the system prompt on the next message). `journal = false` in the
+config turns it off for good, and `sparkle chat --no-journal` starts one chat without it. One-shot prompts and
 `--plain` chats never see it.
 
 ## System prompts
@@ -128,6 +130,12 @@ new chats start with it; turning it off forgets it. Text set with `/system` is k
 `custom_prompt.md` in the config folder. Prompts given on the command line apply to that run only.
 An explicit `--system`, `--system-prompt` or `--persona` takes priority over the default, and a
 continued conversation keeps the system prompt it started with.
+
+Switching the prompt partway through a conversation draws a `── System prompt: NAME` divider
+where it happened, and the model is told at the same point that the replies above were written
+under an earlier prompt. Many chat templates (llama.cpp's Qwen-style ones among them) reject a
+system message after the first, so that note travels at the start of the next user message as a
+`[sparkle: …]` line. The note is for this session only and is not saved to history.
 
 Most library prompts were written for another product and describe its features, such as web
 search, artifacts or memory of past chats, so a model will offer them. The chat therefore opens

@@ -111,9 +111,7 @@ impl App {
             "/persona" => self.set_persona(argument),
             "/prompts" => self.prompts_command(argument),
             "/system" => {
-                self.system = (!argument.is_empty()).then(|| argument.to_string());
-                self.persona = None;
-                self.measured_context = None;
+                self.set_system((!argument.is_empty()).then(|| argument.to_string()), None);
                 self.notice = Some(
                     if self.system.is_some() { "System prompt set" } else { "System prompt cleared" }
                         .into(),
@@ -154,15 +152,11 @@ impl App {
             let names: Vec<&str> = personas::PERSONAS.iter().map(|persona| persona.name).collect();
             self.notice = Some(format!("Personas: {}", names.join(", ")));
         } else if name == "off" {
-            self.persona = None;
-            self.system = None;
-            self.measured_context = None;
+            self.set_system(None, None);
             self.notice = Some("Persona cleared".into());
             self.remember_prompt(None);
         } else if let Some(persona) = personas::find(name) {
-            self.persona = Some(persona.name.to_string());
-            self.system = Some(persona.prompt.to_string());
-            self.measured_context = None;
+            self.set_system(Some(persona.prompt.to_string()), Some(persona.name.to_string()));
             self.notice = Some(format!("Persona: {}", persona.name));
             self.remember_prompt(Some(persona.name));
         } else {
@@ -178,8 +172,7 @@ impl App {
         if library::load(name, self.prompt_pack.as_deref()).is_ok() {
             return false;
         }
-        self.persona = None;
-        self.system = None;
+        self.set_system(None, None);
         true
     }
 
@@ -224,9 +217,7 @@ impl App {
     /// Makes a named prompt or file the system prompt, and says how it fits the model.
     pub(super) fn use_prompt(&mut self, name: &str) -> Result<(), String> {
         if name == library::OFF {
-            self.persona = None;
-            self.system = None;
-            self.measured_context = None;
+            self.set_system(None, None);
             self.notice = Some("System prompt cleared".into());
             self.remember_prompt(None);
             return Ok(());
@@ -280,9 +271,7 @@ impl App {
 
     pub(super) fn apply_prompt(&mut self, loaded: library::Loaded) {
         let size = size_label(loaded.text.len());
-        self.system = Some(loaded.text);
-        self.persona = Some(loaded.label.clone());
-        self.measured_context = None;
+        self.set_system(Some(loaded.text), Some(loaded.label.clone()));
         self.notice = Some(match self.context_warning() {
             Some((_, warning)) => format!("{}: {warning}", loaded.label),
             None => format!("System prompt: {}, {size}", loaded.label),
@@ -313,8 +302,13 @@ impl App {
     /// Lets the person read or clear the model's journal. Reading it is their choice; nothing
     /// here is shown in the conversation unless they ask.
     fn show_journal(&mut self, argument: &str) {
-        let Some(journal) = &self.journal else {
-            self.notice = Some("The journal is off. Set journal = true in config.toml".into());
+        match argument {
+            "on" => return self.switch_journal(true),
+            "off" => return self.switch_journal(false),
+            _ => {}
+        }
+        let Some(journal) = self.journal.as_ref().or(self.shelved_journal.as_ref()) else {
+            self.notice = Some("The journal is off in this chat".into());
             return;
         };
         match argument {
@@ -334,7 +328,29 @@ impl App {
                 Err(error) => self.notice = Some(format!("Could not clear the journal: {error}")),
             },
             "path" => self.notice = Some(journal.path().display().to_string()),
-            _ => self.notice = Some("Usage: /journal [clear|path]".into()),
+            _ => self.notice = Some("Usage: /journal [on|off|clear|path]".into()),
         }
+    }
+
+    /// Switches the journal on or off for this chat. It takes effect on the next request: her
+    /// notes join or leave the system prompt, and she keeps notes only while it is on.
+    fn switch_journal(&mut self, on: bool) {
+        if on == self.journal.is_some() {
+            self.notice = Some(format!("The journal is already {}", if on { "on" } else { "off" }));
+            return;
+        }
+        let (from, to) = if on {
+            (&mut self.shelved_journal, &mut self.journal)
+        } else {
+            (&mut self.journal, &mut self.shelved_journal)
+        };
+        let Some(journal) = from.take() else {
+            self.notice = Some("There is no journal in this chat".into());
+            return;
+        };
+        *to = Some(journal);
+        self.reopen_journal();
+        self.measured_context = None;
+        self.notice = Some(if on { "Journal on" } else { "Journal off" }.into());
     }
 }

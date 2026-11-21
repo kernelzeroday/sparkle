@@ -145,7 +145,16 @@ fn render_turn(
                 }
             }
         }
-        Some(Role::User | Role::System) => {
+        Some(Role::System) => {
+            let rule = if icons.assistant == "*" { "-" } else { "─" };
+            let label = format!("{rule}{rule} {} System prompt: {} ", icons.persona, turn.text);
+            let fill = columns.saturating_sub(label.width());
+            lines.push(Line::from(Span::styled(
+                format!("{label}{}", rule.repeat(fill)),
+                Style::new().fg(theme.muted),
+            )));
+        }
+        Some(Role::User) => {
             let bar = Span::styled("▍ ", Style::new().fg(theme.user));
             prefixed(&mut lines, &turn.text, columns, bar.clone(), Style::new().fg(theme.text));
             if turn.attached_files > 0 {

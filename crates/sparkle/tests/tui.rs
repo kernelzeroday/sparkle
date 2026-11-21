@@ -203,6 +203,13 @@ fn the_chat_gives_the_model_a_journal_but_one_shot_prompts_do_not() {
     off.wait_for("Hello world");
     assert_eq!(harness.last_body()["messages"][0]["content"], "Be brief");
     off.quit();
+
+    harness.write_file("config.toml", "journal = true\n");
+    let mut skipped = Tui::open(&harness, &["chat", "--no-journal", "--system", "Be brief"]);
+    skipped.ask(&harness, "hello");
+    skipped.wait_for("Hello world");
+    assert_eq!(harness.last_body()["messages"][0]["content"], "Be brief");
+    skipped.quit();
 }
 
 #[test]

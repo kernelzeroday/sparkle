@@ -444,10 +444,8 @@ async fn run_chat(args: ChatArgs) -> Result<()> {
         show_thinking_file,
         sparkle_context: settings.sparkle_context.unwrap_or(true),
         mouse: settings.mouse.unwrap_or(true),
-        journal: settings
-            .journal
-            .unwrap_or(true)
-            .then(|| sparkle_core::journal::Journal::new(journal_file)),
+        journal: Some(sparkle_core::journal::Journal::new(journal_file)),
+        journal_on: !args.no_journal && settings.journal.unwrap_or(true),
         default_prompt_file,
     };
     if let Some(conversation) = sparkle_tui::run(session).await? {
@@ -740,7 +738,7 @@ async fn main() -> Result<()> {
             let bare = args.prompt.is_none() && !one_shot && std::io::stdin().is_terminal();
             if bare && std::io::stdout().is_terminal() {
                 let hide_reasoning = cli.prompt.hide_reasoning;
-                let args = ChatArgs { model: cli.prompt.model, plain: false, hide_reasoning };
+                let args = ChatArgs { model: cli.prompt.model, plain: false, hide_reasoning, no_journal: false };
                 run_chat(args).await
             } else {
                 run_prompt(cli.prompt).await

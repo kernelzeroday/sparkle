@@ -49,7 +49,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/retry", "Regenerate the last reply"),
     ("/edit", "Edit the last reply in $EDITOR"),
     ("/compact", "Compact earlier messages: /compact [summary|handoff|shake|trim] [FOCUS]"),
-    ("/journal", "Read the model's journal: /journal [clear|path]"),
+    ("/journal", "Read the model's journal: /journal [on|off|clear|path]"),
     ("/quit", "Leave the chat"),
 ];
 
@@ -104,8 +104,10 @@ pub struct ChatSession {
     pub retries: u32,
     /// Where ctrl+t saves whether thinking is shown, for the next run.
     pub show_thinking_file: Option<PathBuf>,
-    /// The model's journal, when it is on.
+    /// The model's journal, when there is one to use.
     pub journal: Option<Journal>,
+    /// Whether the journal starts on; `/journal on` and `/journal off` switch it in the chat.
+    pub journal_on: bool,
     /// Tell the model she is in sparkle, ahead of any chosen system prompt.
     pub sparkle_context: bool,
     /// Take mouse wheel events, so the wheel scrolls the conversation.
@@ -152,6 +154,26 @@ impl Turn {
         Self { text: text.into(), ..Self::default() }
     }
 
+    /// Marks where the system prompt was switched mid-conversation; `label` names the new one.
+    /// It is drawn as a divider and reaches the model as a note on the next message.
+    pub(super) fn prompt_switch(label: impl Into<String>) -> Self {
+        Self::new(Role::System, label)
+    }
+
+    pub fn is_prompt_switch(&self) -> bool {
+        self.role == Some(Role::System)
+    }
+
+    /// The note the model reads where the system prompt was switched. Strict chat templates
+    /// reject a system message after the first, so it travels with the next user message.
+    fn switch_note(&self) -> String {
+        format!(
+            "[sparkle: the system prompt was switched here to {}. Replies above were written under \
+             the earlier prompt; follow the current one from now on.]",
+            self.text
+        )
+    }
+
     /// A compaction summary replacing earlier turns on the wire. The header reaches the model
     /// while the transcript renders a divider (and optional expandable summary).
     fn summary(text: impl Into<String>, compaction: Option<CompactionInfo>) -> Self {
@@ -165,7 +187,7 @@ impl Turn {
 
     /// Whether this turn is part of what the model receives.
     fn is_sent(&self) -> bool {
-        self.role.is_some() && !self.text.is_empty()
+        matches!(self.role, Some(Role::User | Role::Assistant)) && !self.text.is_empty()
     }
 
     /// A reply that ran to its end, which makes the turns up to it safe to summarize.
@@ -360,6 +382,8 @@ pub struct App {
     /// What was typed before moving through the history.
     history_draft: String,
     pub journal: Option<Journal>,
+    /// The journal while it is switched off, kept so `/journal on` can bring it back.
+    pub(super) shelved_journal: Option<Journal>,
     /// The journal as this conversation opened with it. It is not refreshed mid-conversation,
     /// so the start of every request stays the same and server prompt caches stay valid.
     pub journal_opening: Option<Opening>,
@@ -429,6 +453,11 @@ impl App {
             .collect();
         let default_prompt =
             session.default_prompt_file.as_deref().and_then(library::saved_default);
+        let (journal, shelved_journal) = if session.journal_on {
+            (session.journal, None)
+        } else {
+            (None, session.journal)
+        };
         let app = Self {
             model: session.model.id,
             wire_model: session.model.wire_name,
@@ -487,16 +516,17 @@ impl App {
             input_history,
             history_index: None,
             history_draft: String::new(),
-            journal_opening: session.journal.as_ref().map(Journal::opening),
+            journal_opening: journal.as_ref().map(Journal::opening),
             setting_note: session
                 .sparkle_context
-                .then(|| setting::note(&library::today(), session.journal.is_some())),
+                .then(|| setting::note(&library::today(), journal.is_some())),
             sparkle_context: session.sparkle_context,
             selection: None,
             last_frame: None,
             copied: None,
             last_click: None,
-            journal: session.journal,
+            journal,
+            shelved_journal,
             generation: 0,
             task: None,
             sender,
@@ -888,13 +918,16 @@ impl App {
     fn retry(&mut self) {
         // Notices such as /help may follow the reply without being part of the conversation.
         let latest = self.last_reply().filter(|index| {
-            self.turns[index + 1..].iter().all(|turn| turn.role.is_none())
+            self.turns[index + 1..].iter().all(|turn| turn.role.is_none() || turn.is_prompt_switch())
         });
         let Some(index) = latest else {
             self.notice = Some("There is no reply to regenerate".into());
             return;
         };
-        self.turns.truncate(index);
+        // A prompt switched since the reply stays, so the new reply is written under it.
+        let switches: Vec<Turn> =
+            self.turns.drain(index..).filter(Turn::is_prompt_switch).collect();
+        self.turns.extend(switches.into_iter().last());
         self.measured_context = None;
         self.begin_reply();
     }
@@ -1120,7 +1153,12 @@ impl App {
             messages.push(Message::new(Role::System, system));
         }
         let start = turns.iter().rposition(|turn| turn.summary).unwrap_or(0);
+        let mut switches: Vec<String> = Vec::new();
         for turn in &turns[start..] {
+            if turn.is_prompt_switch() {
+                switches.push(turn.switch_note());
+                continue;
+            }
             let Some(role) = turn.role.filter(|_| !turn.text.is_empty() || !turn.attachments.is_empty())
             else {
                 continue;
@@ -1139,8 +1177,47 @@ impl App {
                     messages.push(message);
                 }
             }
+            if role == Role::User
+                && !switches.is_empty()
+                && let Some(message) = messages.last_mut()
+            {
+                switches.push(std::mem::take(&mut message.content));
+                message.content = switches.join("\n\n");
+                switches.clear();
+            }
+        }
+        // A switch after the last message, as before /retry, goes with that message.
+        if !switches.is_empty()
+            && let Some(message) = messages.iter_mut().rev().find(|message| message.role == Role::User)
+        {
+            switches.insert(0, std::mem::take(&mut message.content));
+            message.content = switches.join("\n\n");
         }
         messages
+    }
+
+    /// Sets the system prompt, and when a conversation is under way marks the switch in it so
+    /// the person sees where it happened and the model learns of it. Switching several times
+    /// before the next message leaves one mark.
+    pub(super) fn set_system(&mut self, system: Option<String>, persona: Option<String>) {
+        let changed = system != self.system;
+        self.system = system;
+        self.persona = persona;
+        self.measured_context = None;
+        let started = self.turns.iter().any(Turn::is_sent);
+        if !changed || !started {
+            return;
+        }
+        if self.turns.last().is_some_and(Turn::is_prompt_switch) {
+            self.turns.pop();
+        }
+        let label = match (&self.persona, &self.system) {
+            (Some(name), _) => name.clone(),
+            (None, Some(_)) => "a custom prompt".to_string(),
+            (None, None) => "none".to_string(),
+        };
+        self.turns.push(Turn::prompt_switch(label));
+        self.dirty = true;
     }
 
 }

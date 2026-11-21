@@ -228,4 +228,8 @@ pub struct ChatArgs {
     /// Hide reasoning (ctrl+t shows it again in the chat interface)
     #[arg(short = 'R', long, help_heading = "Output")]
     pub hide_reasoning: bool,
+
+    /// Start without the journal: she neither sees nor writes notes this session
+    #[arg(long, help_heading = "Conversation")]
+    pub no_journal: bool,
 }

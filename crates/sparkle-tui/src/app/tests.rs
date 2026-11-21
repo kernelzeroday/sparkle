@@ -90,6 +90,7 @@ fn session_with(
         retries: 5,
         show_thinking_file: None,
         journal: None,
+        journal_on: true,
         sparkle_context: false,
         mouse: false,
         default_prompt_file: None,
@@ -1630,4 +1631,68 @@ async fn there_is_no_context_reading_without_the_note_that_explains_it() {
     say(&mut app, &mut receiver, &"word ".repeat(500)).await;
     let requests = provider.requests.lock().unwrap();
     assert!(!requests[0].messages.last().unwrap().content.contains("[sparkle:"));
+}
+
+#[tokio::test]
+async fn the_journal_switches_off_and_on_within_a_chat() {
+    let (mut app, mut receiver, provider) =
+        app_with(noting("Sure. <journal keep=\"2w\">Likes tea</journal>"), None);
+    app.system = Some("Be kind".into());
+    let journal = with_journal(&mut app, "switches");
+
+    app.dispatch("/journal off".into());
+    assert_eq!(app.notice.as_deref(), Some("Journal off"));
+    say(&mut app, &mut receiver, "I like tea").await;
+    assert_eq!(provider.requests.lock().unwrap()[0].messages[0].content, "Be kind");
+    assert!(journal.entries().is_empty(), "no notes are kept while it is off");
+    app.dispatch("/journal off".into());
+    assert_eq!(app.notice.as_deref(), Some("The journal is already off"));
+
+    app.dispatch("/journal on".into());
+    assert_eq!(app.notice.as_deref(), Some("Journal on"));
+    say(&mut app, &mut receiver, "and biscuits").await;
+    let system = provider.requests.lock().unwrap()[1].messages[0].content.clone();
+    assert!(system.starts_with("Be kind\n\nYou keep a journal"), "{system}");
+    assert_eq!(journal.entries().len(), 1);
+    journal.clear().unwrap();
+}
+
+#[tokio::test]
+async fn switching_the_prompt_mid_conversation_is_marked_and_told_to_the_model() {
+    let (mut app, mut receiver, provider) = app_with(reply_events(), None);
+    // Before anything is said there is nothing to mark.
+    app.dispatch("/system Be brief".into());
+    assert!(!app.turns.iter().any(Turn::is_prompt_switch));
+    say(&mut app, &mut receiver, "hi").await;
+
+    app.dispatch("/system Be a pirate".into());
+    app.dispatch("/persona off".into());
+    app.dispatch("/system Be a pirate".into());
+    let switches: Vec<&Turn> = app.turns.iter().filter(|turn| turn.is_prompt_switch()).collect();
+    assert_eq!(switches.len(), 1, "switching again before a message leaves one mark");
+    assert_eq!(switches[0].text, "a custom prompt");
+
+    say(&mut app, &mut receiver, "who are you?").await;
+    let requests = provider.requests.lock().unwrap();
+    let messages = &requests[1].messages;
+    assert_eq!(messages[0].role, Role::System);
+    assert_eq!(messages[0].content, "Be a pirate");
+    assert!(messages[1..].iter().all(|message| message.role != Role::System), "strict templates");
+    let last = &messages.last().unwrap().content;
+    assert!(last.starts_with("[sparkle: the system prompt was switched here to a custom prompt."), "{last}");
+    assert!(last.ends_with("who are you?"), "{last}");
+}
+
+#[tokio::test]
+async fn a_retry_after_a_prompt_switch_keeps_the_switch() {
+    let (mut app, mut receiver, provider) = app_with(reply_events(), None);
+    say(&mut app, &mut receiver, "hi").await;
+    app.dispatch("/system Be a pirate".into());
+    app.dispatch("/retry".into());
+    drain(&mut app, &mut receiver).await;
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let last = &requests[1].messages.last().unwrap().content;
+    assert!(last.starts_with("hi\n\n[sparkle: the system prompt was switched"), "{last}");
+    assert!(app.turns.iter().any(Turn::is_prompt_switch));
 }
