@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 pub const REPLY: &str = "Hello world\n\n```python\nprint('hi')\n```\n\n```sh\nls\n```";
 pub const GENERATED_TITLE: &str = "Mock chat title";
 pub const MOCK_SUMMARY: &str = "Mock summary";
+/// One paragraph several terminal widths long, for testing how replies wrap.
+pub const LONG_REPLY: &str = "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua ut enim ad minim veniam quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur";
 pub const CONTEXT_SIZE: u64 = 8000;
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -80,6 +82,8 @@ fn respond(stream: &mut std::net::TcpStream, recorded: &Recorded) {
     let pause = Duration::from_millis(if text.contains("slowly") { 700 } else { 0 });
     let mut parts = if text.starts_with("Summarize the conversation") {
         vec![sse(json!({ "content": MOCK_SUMMARY }))]
+    } else if text.contains("long-reply") {
+        vec![sse(json!({ "content": LONG_REPLY }))]
     } else {
         vec![
             sse(json!({ "reasoning_content": "Thinking hard" })),

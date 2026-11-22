@@ -35,6 +35,9 @@ sparkle chat --plain                     # classic line-by-line chat
 ```
 
 Replies go to stdout. Reasoning and animation go to stderr, so pipes receive only the reply.
+In a terminal, replies and reasoning wrap at the same reading width as the chat (two columns in
+from the edge, at most 110) and code blocks are left unwrapped; `--no-wrap` leaves wrapping to the
+terminal. Output that is piped or redirected is never wrapped.
 
 ## Chat keys
 

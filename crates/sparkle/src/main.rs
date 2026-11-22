@@ -432,7 +432,8 @@ async fn run_prompt(args: PromptArgs) -> Result<()> {
 
     let buffered = args.json || args.extract || args.extract_last;
     let hide_reasoning = args.json || thinking_hidden(args.hide_reasoning, &context);
-    let render = RenderOptions { hide_reasoning, prefill: prefill.as_deref(), buffered };
+    let render =
+        RenderOptions { hide_reasoning, prefill: prefill.as_deref(), buffered, wrap: !args.no_wrap };
     let prefix = prefill.as_deref().unwrap_or("");
     if !buffered && !prefix.is_empty() {
         print!("{prefix}");
@@ -612,7 +613,8 @@ async fn run_plain_chat(mut context: RunContext, args: &ChatArgs) -> Result<()> 
         print!("{prefix}");
         std::io::stdout().flush()?;
         let hide_reasoning = thinking_hidden(args.hide_reasoning, &context);
-        let render = RenderOptions { hide_reasoning, prefill: Some(&prefix), buffered: false };
+        let render =
+            RenderOptions { hide_reasoning, prefill: Some(&prefix), buffered: false, wrap: !args.no_wrap };
         match plain::stream_reply(context.provider.as_ref(), &request, render).await {
             Ok(outcome) => {
                 println!();
@@ -831,7 +833,13 @@ async fn main() -> Result<()> {
             let bare = args.prompt.is_none() && !one_shot && std::io::stdin().is_terminal();
             if bare && std::io::stdout().is_terminal() {
                 let hide_reasoning = cli.prompt.hide_reasoning;
-                let args = ChatArgs { model: cli.prompt.model, plain: false, hide_reasoning, no_journal: false };
+                let args = ChatArgs {
+                    model: cli.prompt.model,
+                    plain: false,
+                    hide_reasoning,
+                    no_wrap: cli.prompt.no_wrap,
+                    no_journal: false,
+                };
                 run_chat(args).await
             } else {
                 run_prompt(cli.prompt).await

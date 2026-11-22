@@ -5,6 +5,7 @@ pub mod app;
 pub mod markdown;
 pub mod picker;
 pub mod clipboard;
+pub mod flow;
 pub mod selection;
 pub mod theme;
 pub mod view;

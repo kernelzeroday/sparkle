@@ -20,7 +20,7 @@ use crate::markdown::{self, wrap_spans};
 use crate::picker::{Entry, Picker};
 use crate::theme::{Icons, Theme};
 
-const MAX_CONTENT_WIDTH: u16 = 110;
+pub(crate) const MAX_CONTENT_WIDTH: u16 = 110;
 const MAX_INPUT_LINES: u16 = 8;
 
 fn seconds(milliseconds: u64) -> String {

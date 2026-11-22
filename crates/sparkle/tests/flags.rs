@@ -196,6 +196,7 @@ const DEDICATED: &[&str] = &[
     "--no-log",
     "--plain",
     "--hide-reasoning",
+    "--no-wrap",
     "--no-journal",
     "--help",
     "--version",

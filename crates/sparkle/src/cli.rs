@@ -199,6 +199,10 @@ pub struct PromptArgs {
     #[arg(short = 'R', long, help_heading = "Output")]
     pub hide_reasoning: bool,
 
+    /// Let the terminal wrap the reply at its edge instead of at the chat's reading width
+    #[arg(long, help_heading = "Output")]
+    pub no_wrap: bool,
+
     /// Show token usage
     #[arg(short, long, help_heading = "Output")]
     pub usage: bool,
@@ -228,6 +232,10 @@ pub struct ChatArgs {
     /// Hide reasoning (ctrl+t shows it again in the chat interface)
     #[arg(short = 'R', long, help_heading = "Output")]
     pub hide_reasoning: bool,
+
+    /// With --plain, let the terminal wrap replies at its edge instead of at the reading width
+    #[arg(long, help_heading = "Output")]
+    pub no_wrap: bool,
 
     /// Start without the journal: she neither sees nor writes notes this session
     #[arg(long, help_heading = "Conversation")]

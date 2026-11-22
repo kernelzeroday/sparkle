@@ -729,3 +729,39 @@ fn piped_input_too_large_for_the_window_is_read_in_parts() {
     assert!(!sent.contains("a line of a very long log"));
     assert!(sent.ends_with("what went wrong?"));
 }
+
+/// The longest row on a terminal screen.
+fn widest_row(screen: &str) -> usize {
+    screen.lines().map(|row| row.trim_end().chars().count()).max().unwrap_or(0)
+}
+
+#[test]
+fn replies_wrap_at_the_reading_width_in_a_terminal_unless_asked_not_to() {
+    // The test terminal is 100 columns, so replies wrap at 98 as they do in the chat.
+    let harness = Harness::new();
+    let mut tui = Tui::spawn(&harness, &["-R", "long-reply"], &[]);
+    assert!(tui.wait_exit(), "{}", tui.raw());
+    tui.wait_for("nulla pariatur");
+    let screen = tui.screen();
+    assert!(widest_row(&screen) <= 98, "{screen}");
+    assert!(screen.contains("lorem ipsum"));
+
+    let mut tui = Tui::spawn(&harness, &["-R", "--no-wrap", "long-reply"], &[]);
+    assert!(tui.wait_exit(), "{}", tui.raw());
+    tui.wait_for("pariatur");
+    assert!(widest_row(&tui.screen()) > 98, "{}", tui.screen());
+
+    let mut tui = Tui::spawn(&harness, &["chat", "--plain", "-R", "--no-wrap"], &[]);
+    tui.send("long-reply\r");
+    tui.wait_for("pariatur");
+    assert!(widest_row(&tui.screen()) > 98, "{}", tui.screen());
+    tui.send("quit\r");
+    assert!(tui.wait_exit());
+}
+
+#[test]
+fn piped_replies_are_never_wrapped() {
+    let harness = Harness::new();
+    let output = harness.run(&["-R", "long-reply"]);
+    assert_eq!(stdout(&output), format!("{LONG_REPLY}\n"));
+}

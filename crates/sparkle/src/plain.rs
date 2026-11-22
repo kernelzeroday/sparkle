@@ -9,6 +9,7 @@ use futures_util::StreamExt;
 use sparkle_core::prefill::PrefillFilter;
 use sparkle_core::{ChatRequest, PromptProgress, Provider, StreamEvent, Usage};
 use sparkle_tui::anim;
+use sparkle_tui::flow::{self, Flow};
 
 const CLEAR_LINE: &str = "\r\x1b[2K";
 
@@ -19,6 +20,8 @@ pub struct RenderOptions<'a> {
     pub prefill: Option<&'a str>,
     /// Collect the reply without printing it, for `--json` and `-x`.
     pub buffered: bool,
+    /// Wrap text at the chat's reading width when it goes to a terminal.
+    pub wrap: bool,
 }
 
 #[derive(Debug, Default)]
@@ -102,6 +105,10 @@ pub async fn stream_reply(
     let stderr_is_terminal = std::io::stderr().is_terminal();
     let mut spinner = Spinner::new(stderr_is_terminal, started);
     let mut thinking_since: Option<Instant> = None;
+    // In a terminal, text wraps at the chat's reading width; anything piped gets it unchanged.
+    let wrap = |enabled: bool| enabled.then(flow::terminal_reading_width).flatten().map(Flow::new);
+    let mut reply_flow = wrap(render.wrap && !render.buffered && std::io::stdout().is_terminal());
+    let mut thinking_flow = wrap(render.wrap && stderr_is_terminal);
     let mut outcome = Outcome::default();
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     let mut stdout = std::io::stdout();
@@ -154,6 +161,7 @@ pub async fn stream_reply(
                     spinner.stop();
                     reasoning_open = true;
                     if stderr_is_terminal {
+                        let text = thinking_flow.as_mut().map_or_else(|| text.clone(), |flow| flow.push(&text));
                         eprint!("\x1b[2m{text}\x1b[0m");
                     } else {
                         eprint!("{text}");
@@ -164,6 +172,9 @@ pub async fn stream_reply(
             StreamEvent::Text(text) => {
                 spinner.stop();
                 if reasoning_open {
+                    if let Some(rest) = thinking_flow.as_mut().map(Flow::finish) {
+                        eprint!("\x1b[2m{rest}\x1b[0m");
+                    }
                     if stderr_is_terminal {
                         let thought = thinking_since.map_or(Duration::ZERO, |since| since.elapsed());
                         let tokens = thinking_tokens(spinner.thinking_bytes);
@@ -176,6 +187,7 @@ pub async fn stream_reply(
                 let text = filter.push(&text);
                 outcome.text.push_str(&text);
                 if !render.buffered {
+                    let text = reply_flow.as_mut().map_or_else(|| text.clone(), |flow| flow.push(&text));
                     stdout.write_all(text.as_bytes())?;
                     stdout.flush()?;
                 }
@@ -186,11 +198,18 @@ pub async fn stream_reply(
     }
     spinner.stop();
     if reasoning_open {
+        if let Some(rest) = thinking_flow.as_mut().map(Flow::finish) {
+            eprint!("\x1b[2m{rest}\x1b[0m");
+        }
         eprintln!();
     }
     let held_back = filter.finish();
     outcome.text.push_str(&held_back);
     if !render.buffered {
+        let held_back = match reply_flow.as_mut() {
+            Some(flow) => format!("{}{}", flow.push(&held_back), flow.finish()),
+            None => held_back,
+        };
         stdout.write_all(held_back.as_bytes())?;
         stdout.flush()?;
     }
