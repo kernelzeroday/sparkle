@@ -77,6 +77,7 @@ fn session_with(
         options: Options::default(),
         prefill: None,
         fragments: Vec::new(),
+        attachments: Vec::new(),
         store,
         conversation_id,
         history,

@@ -1024,3 +1024,90 @@ fn an_attached_file_too_large_for_the_window_is_read_in_parts_after_asking() {
     assert!(harness.chat_requests().len() > 2);
     tui.quit();
 }
+
+// Piped input
+
+#[test]
+fn piping_into_chat_opens_the_full_screen_chat_with_the_input_attached() {
+    let harness = Harness::new();
+    no_smart_titles(&harness);
+    let article = "PIPED ARTICLE\nline two of the article\nline three\n";
+    let mut tui = Tui::spawn_piped(&harness, article, &["chat"]);
+    tui.wait_for("Chatting with mock");
+    tui.wait_for("1 file attached");
+    // Nothing is sent until a message is typed: the piped lines are not messages.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(harness.chat_requests().is_empty(), "{:?}", harness.chat_requests().len());
+
+    tui.ask(&harness, "summarize it");
+    tui.wait_for("Hello world");
+    let sent = contents(&harness.last_body());
+    assert_eq!(sent.last().unwrap(), &format!("{article}\nsummarize it"));
+    assert_eq!(harness.chat_requests().len(), 1);
+
+    // The keyboard still works for a second message, which goes without the article.
+    tui.ask(&harness, "and more");
+    let sent = contents(&harness.last_body());
+    assert_eq!(sent.last().unwrap(), "and more");
+    tui.quit();
+}
+
+#[test]
+fn a_piped_input_too_large_for_the_window_is_offered_for_reading_in_parts() {
+    let harness = Harness::new();
+    no_smart_titles(&harness);
+    let log = "a line of a very long log\n".repeat(4_000);
+    let mut tui = Tui::spawn_piped(&harness, &log, &["chat"]);
+    tui.wait_for("Context window: 8k tokens");
+    tui.send("what went wrong?\r");
+    tui.wait_for("the piped input is");
+    tui.wait_for("enter: read it in");
+    tui.send("\r");
+    tui.wait_for("Hello world");
+    tui.wait_gone("esc to stop");
+    let sent = contents(&harness.last_body());
+    assert!(sent.last().unwrap().starts_with("[sparkle: the piped input (~"), "{sent:?}");
+    tui.quit();
+}
+
+#[test]
+fn a_piped_image_goes_to_the_chat_as_an_attachment() {
+    let harness = Harness::new();
+    no_smart_titles(&harness);
+    let mut tui = Tui::spawn_piped(&harness, b"\x89PNG\r\n\x1a\nnot really", &["chat"]);
+    tui.wait_for("1 file attached");
+    tui.ask(&harness, "what is it?");
+    let body = harness.last_body();
+    let content = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+    assert_eq!(content[1]["type"], "image_url", "{content}");
+    tui.quit();
+}
+
+#[test]
+fn plain_chat_still_reads_its_lines_from_a_pipe() {
+    let harness = Harness::new();
+    let output = harness.run_with_stdin(&["chat", "--plain", "-R"], "first\nsecond\nquit\n");
+    assert!(output.status.success(), "{}", stderr(&output));
+    let messages = harness.last_body()["messages"].as_array().unwrap().clone();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+}
+
+#[test]
+fn the_editor_gets_the_keyboard_when_input_was_piped() {
+    use std::os::unix::fs::PermissionsExt;
+    let harness = Harness::new();
+    no_smart_titles(&harness);
+    // An editor that takes its new text from the keyboard: from a spent pipe it would get nothing.
+    let editor = harness.write_file("editor.sh", "#!/bin/sh\nread line\nprintf '%s\\n' \"$line\" > \"$1\"\n");
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut tui = Tui::spawn_piped_with(&harness, "context\n", &["chat"], &[("EDITOR", &editor)]);
+    tui.wait_for("1 file attached");
+    tui.ask(&harness, "hello");
+    tui.wait_for("Hello world");
+    tui.send("/edit\r");
+    std::thread::sleep(Duration::from_millis(500));
+    tui.send("TYPED IN THE EDITOR\r");
+    tui.wait_for("Reply updated");
+    tui.wait_for("TYPED IN THE EDITOR");
+    tui.quit();
+}

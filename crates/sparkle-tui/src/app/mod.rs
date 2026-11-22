@@ -91,6 +91,8 @@ pub struct ChatSession {
     pub prefill: Option<String>,
     /// File contents sent ahead of the first message.
     pub fragments: Vec<Fragment>,
+    /// Images, PDFs and audio sent with the first message.
+    pub attachments: Vec<Attachment>,
     pub store: Option<Store>,
     pub conversation_id: Option<String>,
     pub history: Vec<StoredMessage>,
@@ -561,7 +563,7 @@ impl App {
             options: session.options,
             prefill: session.prefill,
             fragments: session.fragments,
-            attachments: Vec::new(),
+            attachments: session.attachments,
             offer: None,
             reading: None,
             store: session.store,

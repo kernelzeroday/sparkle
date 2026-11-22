@@ -10,7 +10,7 @@ pub mod selection;
 pub mod theme;
 pub mod view;
 
-use std::io::{self, Write, stdout};
+use std::io::{self, IsTerminal, Write, stdout};
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::Command;
 use std::sync::Arc;
@@ -121,12 +121,16 @@ fn edit_in_editor(text: &str) -> io::Result<String> {
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".to_string());
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(format!("{editor} \"$1\""))
-        .arg("sparkle-editor")
-        .arg(&path)
-        .status();
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(format!("{editor} \"$1\"")).arg("sparkle-editor").arg(&path);
+    // When something was piped into sparkle, stdin is that spent pipe; the editor needs the
+    // keyboard.
+    if !io::stdin().is_terminal()
+        && let Ok(tty) = std::fs::File::open("/dev/tty")
+    {
+        command.stdin(tty);
+    }
+    let status = command.status();
     let result = status.and_then(|status| {
         if status.success() {
             std::fs::read_to_string(&path)

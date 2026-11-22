@@ -479,12 +479,39 @@ async fn run_prompt(args: PromptArgs) -> Result<()> {
     Ok(())
 }
 
+/// What was piped into a chat: text becomes a file attached to the first message, and an image,
+/// PDF or audio file an attachment. Nothing piped, or an empty pipe, gives neither.
+fn read_piped_for_chat() -> Result<(Option<Fragment>, Option<Attachment>)> {
+    if std::io::stdin().is_terminal() {
+        return Ok((None, None));
+    }
+    let mut bytes = Vec::new();
+    std::io::stdin().read_to_end(&mut bytes).context("could not read stdin")?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok((None, None));
+    }
+    if sparkle_core::types::sniff_mime(&bytes).is_some() {
+        return Ok((None, Some(Attachment::load("-", None, Some(&bytes))?)));
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok((Some(Fragment { name: "the piped input".into(), text }), None))
+}
+
+/// Whether the keyboard can be read from the terminal even though stdin is a pipe.
+fn has_terminal() -> bool {
+    std::fs::File::open("/dev/tty").is_ok()
+}
+
 async fn run_chat(args: ChatArgs) -> Result<()> {
-    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let context = prepare(&args.model)?;
+    // With stdin piped in, the full-screen chat still reads keys from the terminal itself, so it
+    // opens whenever there is one to draw on. Plain chat keeps reading its lines from stdin, so
+    // that it can be scripted.
+    let interactive = std::io::stdout().is_terminal() && (std::io::stdin().is_terminal() || has_terminal());
     if args.plain || !interactive {
         return run_plain_chat(context, &args).await;
     }
+    let (piped_text, piped_attachment) = read_piped_for_chat()?;
 
     let settings = context.registry.settings.clone();
     let default_prompt_file = Some(context.paths.default_prompt());
@@ -522,7 +549,9 @@ async fn run_chat(args: ChatArgs) -> Result<()> {
             .into_iter()
             .zip(&args.model.fragments)
             .map(|(text, path)| Fragment { name: path.clone(), text })
+            .chain(piped_text)
             .collect(),
+        attachments: piped_attachment.into_iter().collect(),
         store: (!args.model.no_log).then_some(context.store),
         conversation_id: context.conversation_id,
         history: context.history,

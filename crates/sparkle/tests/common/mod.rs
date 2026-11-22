@@ -291,11 +291,38 @@ impl Tui {
     }
 
     pub fn spawn(harness: &Harness, args: &[&str], env: &[(&str, &str)]) -> Self {
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_sparkle"));
+        command.args(args);
+        Self::start(harness, command, env)
+    }
+
+    /// Runs `input | sparkle ARGS` in the terminal, so sparkle's stdin is a pipe while its output
+    /// and keyboard are the terminal.
+    pub fn spawn_piped(harness: &Harness, input: impl AsRef<[u8]>, args: &[&str]) -> Self {
+        Self::spawn_piped_with(harness, input, args, &[])
+    }
+
+    pub fn spawn_piped_with(
+        harness: &Harness,
+        input: impl AsRef<[u8]>,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Self {
+        let file = harness.home.join("piped-input");
+        std::fs::write(&file, input).unwrap();
+        let mut command = CommandBuilder::new("sh");
+        command.arg("-c");
+        command.arg("file=\"$1\"; shift; cat \"$file\" | \"$0\" \"$@\"");
+        command.arg(env!("CARGO_BIN_EXE_sparkle"));
+        command.arg(&file);
+        command.args(args);
+        Self::start(harness, command, env)
+    }
+
+    fn start(harness: &Harness, mut command: CommandBuilder, env: &[(&str, &str)]) -> Self {
         let (rows, cols) = (32, 100);
         let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
         let pair = native_pty_system().openpty(size).unwrap();
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_sparkle"));
-        command.args(args);
         command.cwd(&harness.home);
         command.env("SPARKLE_HOME", &harness.home);
         command.env("LLM_USER_PATH", &harness.home);
