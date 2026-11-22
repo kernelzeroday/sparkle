@@ -70,6 +70,19 @@ fn reply_stats(turn: &Turn) -> String {
     parts.join(" · ")
 }
 
+/// What was attached to a sent message, and whether it was read in parts.
+fn turn_attached_label(turn: &Turn) -> Option<String> {
+    if turn.attached_files == 0 {
+        return None;
+    }
+    let mut label = attached_label(turn.attached_files);
+    if turn.read_in_parts > 0 {
+        let parts = turn.read_in_parts;
+        label.push_str(&format!(", read in {parts} part{}", if parts == 1 { "" } else { "s" }));
+    }
+    Some(label)
+}
+
 fn attached_label(count: usize) -> String {
     format!("{count} file{} attached", if count == 1 { "" } else { "s" })
 }
@@ -154,15 +167,19 @@ fn render_turn(
                 Style::new().fg(theme.muted),
             )));
         }
+        Some(Role::User) if turn.automatic => {
+            // Sparkle's own opening, set apart from what the person wrote.
+            let bar = Span::styled("  ", Style::new());
+            let text = format!("{} sparkle asked: {}", icons.assistant, turn.text);
+            prefixed(&mut lines, &text, columns, bar.clone(), Style::new().fg(theme.muted).add_modifier(Modifier::ITALIC));
+            if let Some(label) = turn_attached_label(turn) {
+                prefixed(&mut lines, &label, columns, bar, Style::new().fg(theme.muted));
+            }
+        }
         Some(Role::User) => {
             let bar = Span::styled("▍ ", Style::new().fg(theme.user));
             prefixed(&mut lines, &turn.text, columns, bar.clone(), Style::new().fg(theme.text));
-            if turn.attached_files > 0 {
-                let mut label = attached_label(turn.attached_files);
-                if turn.read_in_parts > 0 {
-                    let parts = turn.read_in_parts;
-                    label.push_str(&format!(", read in {parts} part{}", if parts == 1 { "" } else { "s" }));
-                }
+            if let Some(label) = turn_attached_label(turn) {
                 prefixed(&mut lines, &label, columns, bar, Style::new().fg(theme.muted));
             }
         }
@@ -1446,6 +1463,23 @@ mod tests {
         let lines: Vec<String> = activity_lines(&app, 100).iter().map(text).collect();
         assert!(lines[0].contains("Rereading the notes on big.log"), "{lines:?}");
         assert!(lines[0].contains("round 2"), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn sparkles_opening_is_drawn_apart_from_the_persons_words() {
+        let (mut app, _receiver, _provider) = app_with(Vec::new(), None);
+        app.turns.push(crate::app::Turn {
+            role: Some(sparkle_core::Role::User),
+            text: "What is it?".into(),
+            automatic: true,
+            attached_files: 1,
+            ..Default::default()
+        });
+        let lines: Vec<String> =
+            render_turn(&app.turns[0], 80, true, &app.theme, &app.icons).iter().map(text).collect();
+        assert!(lines[0].starts_with("  * sparkle asked: What is it?"), "{lines:?}");
+        assert!(!lines[0].contains('▍'));
+        assert!(lines[1].contains("1 file attached"));
     }
 
     #[tokio::test]

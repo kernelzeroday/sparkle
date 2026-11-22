@@ -1035,13 +1035,15 @@ fn piping_into_chat_opens_the_full_screen_chat_with_the_input_attached() {
     let mut tui = Tui::spawn_piped(&harness, article, &["chat"]);
     // With no message of its own, the chat asks about the input straight away, in one message:
     // the piped lines are not messages.
-    tui.wait_for("Here is the piped input");
     tui.wait_for("1 file attached");
     tui.wait_for("Hello world");
     tui.wait_gone("esc to stop");
     let sent = contents(&harness.last_body());
-    let opening = "Here is the piped input. Read it and tell me what it is and what matters most in it.";
-    assert_eq!(sent.last().unwrap(), &format!("{article}\n{opening}"));
+    // The model is told sparkle wrote the opening, and the screen shows it as sparkle's.
+    let note = format!("{article}\n{} ", sparkle_tui::app::OPENING_NOTE);
+    let opening = sent.last().unwrap().strip_prefix(&note).unwrap();
+    assert!(sparkle_tui::app::PIPED_OPENINGS.contains(&opening), "{opening}");
+    assert!(tui.screen().contains("sparkle asked:"), "{}", tui.screen());
     assert_eq!(harness.chat_requests().len(), 1);
 
     // The keyboard still works for a second message, which goes without the article.

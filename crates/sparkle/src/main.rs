@@ -14,7 +14,7 @@ use sparkle_core::{
     Attachment, ChatRequest, Message, Options, Provider, Role, digest, extract, personas, schema,
 };
 use sparkle_store::{NewMessage, Store, StoredMessage};
-use sparkle_tui::app::PIPED_OPENING;
+use sparkle_tui::app::piped_opening;
 use sparkle_tui::{ChatSession, Fragment, Icons, ResolvedModel, Theme};
 use serde_json::{Value, json};
 
@@ -514,7 +514,7 @@ async fn run_chat(args: ChatArgs) -> Result<()> {
     }
     let (piped_text, piped_attachment) = read_piped_for_chat()?;
     let piped = piped_text.is_some() || piped_attachment.is_some();
-    let opening = args.prompt.clone().or_else(|| piped.then(|| PIPED_OPENING.to_string()));
+    let opening = args.prompt.clone().or_else(|| piped.then(|| piped_opening().to_string()));
 
     let settings = context.registry.settings.clone();
     let default_prompt_file = Some(context.paths.default_prompt());
@@ -555,6 +555,7 @@ async fn run_chat(args: ChatArgs) -> Result<()> {
             .chain(piped_text)
             .collect(),
         opening,
+        opening_is_automatic: args.prompt.is_none() && piped,
         attachments: piped_attachment.into_iter().collect(),
         store: (!args.model.no_log).then_some(context.store),
         conversation_id: context.conversation_id,

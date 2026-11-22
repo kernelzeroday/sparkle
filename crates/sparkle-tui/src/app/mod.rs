@@ -70,9 +70,48 @@ const EXIT_WINDOW: Duration = Duration::from_secs(2);
 /// How long the first message waits to learn the context window before going without it.
 const OPENING_WAIT: Duration = Duration::from_secs(10);
 
-/// What a chat opened with piped input and no message of its own asks first.
-pub const PIPED_OPENING: &str =
-    "Here is the piped input. Read it and tell me what it is and what matters most in it.";
+/// What a chat opened with piped input and no message of its own may ask first. Each asks what
+/// the input is and what matters in it, in its own words, so the opening is not the same every
+/// time.
+pub const PIPED_OPENINGS: [&str; 25] = [
+    "Here is the piped input. Read it and tell me what it is and what matters most in it.",
+    "I've piped something in for you. What is it, and what stands out?",
+    "Take a look at what I just piped in. What are we looking at, and what's worth knowing?",
+    "Could you read through the piped input and tell me what it's about and what's important?",
+    "Something came in through the pipe. What is it, and what should I pay attention to?",
+    "Have a read of the piped text. Give me the gist and the parts that matter most.",
+    "I sent this through a pipe. What is it, and what would you call out first?",
+    "What did I just pipe in? Tell me what it is and what's most important in it.",
+    "Here's some piped input. Walk me through what it is and what's significant about it.",
+    "Read the piped input for me. What kind of thing is it, and what are the key points?",
+    "I've handed you something through the pipe. What's it about, and what matters here?",
+    "Look over the piped text and tell me what it is, then what's worth taking away from it.",
+    "This came in on stdin. What is it, and what jumps out at you?",
+    "Can you make sense of the piped input? Tell me what it is and what's most notable.",
+    "I piped this over. Summarize what it is and point out what matters most.",
+    "Here's what I piped in. What's going on in it, and what's the important part?",
+    "Give the piped input a read. What is it, and what should I know about it?",
+    "Piped in for you: what is this, and what's the heart of it?",
+    "Have a look at the input I piped. What is it, and where's the substance?",
+    "I've fed you something through a pipe. Tell me what it is and what deserves attention.",
+    "Read what came through the pipe and tell me what it is and why it matters.",
+    "Here's something from the pipe. What are we dealing with, and what are the highlights?",
+    "Please go through the piped input. What is it, and what would you flag as most important?",
+    "What's in the piped input? Tell me what it is and the parts worth focusing on.",
+    "I've passed you some text through a pipe. What is it, and what's the main thing to understand?",
+];
+
+/// Put ahead of an opening sparkle wrote, so the model does not take it for the person's words.
+pub const OPENING_NOTE: &str = "[sparkle: input was piped into this chat without a message, so \
+sparkle wrote this opening for the person]";
+
+/// One of the piped openings, picked afresh each time a chat opens.
+pub fn piped_opening() -> &'static str {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.subsec_nanos());
+    PIPED_OPENINGS[nanos as usize % PIPED_OPENINGS.len()]
+}
 
 /// How long a local model may take to name a conversation.
 const TITLE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -102,6 +141,8 @@ pub struct ChatSession {
     pub attachments: Vec<Attachment>,
     /// A first message sent as soon as the chat opens.
     pub opening: Option<String>,
+    /// Whether sparkle wrote the opening, rather than the person.
+    pub opening_is_automatic: bool,
     pub store: Option<Store>,
     pub conversation_id: Option<String>,
     pub history: Vec<StoredMessage>,
@@ -216,6 +257,8 @@ pub struct Turn {
     pub attached_files: usize,
     /// How many parts the attached files were read in, when they were too large to send whole.
     pub read_in_parts: usize,
+    /// Written by sparkle rather than the person, as the opening for piped input.
+    pub automatic: bool,
     pub reasoning: String,
     pub model: String,
     pub error: Option<String>,
@@ -290,12 +333,21 @@ impl Turn {
             && !self.interrupted
     }
 
+    /// The text as the model reads it: an opening sparkle wrote says so.
+    fn body(&self) -> std::borrow::Cow<'_, str> {
+        if self.automatic {
+            format!("{OPENING_NOTE} {}", self.text).into()
+        } else {
+            self.text.as_str().into()
+        }
+    }
+
     /// The message as history keeps it: attached files, then the text.
     fn stored_text(&self) -> String {
         if self.context.is_empty() {
-            self.text.clone()
+            self.body().into_owned()
         } else {
-            format!("{}\n{}", self.context, self.text)
+            format!("{}\n{}", self.context, self.body())
         }
     }
 
@@ -310,9 +362,10 @@ impl Turn {
 
     /// The size of `wire_text` in bytes.
     fn wire_len(&self) -> usize {
+        let body = self.text.len() + if self.automatic { OPENING_NOTE.len() + 1 } else { 0 };
         let stored = match self.context.len() {
-            0 => self.text.len(),
-            context => context + 1 + self.text.len(),
+            0 => body,
+            context => context + 1 + body,
         };
         stored + self.meter.as_ref().map_or(0, |meter| meter.len() + 2)
     }
@@ -447,6 +500,11 @@ pub struct App {
     /// A message to send as soon as the context window is known, so that the chat starts on its
     /// own.
     pub opening: Option<String>,
+    /// Whether sparkle wrote `opening`, rather than the person.
+    pub opening_is_automatic: bool,
+    /// The opening sparkle wrote, while it is on its way out: it is marked as sparkle's in the
+    /// message it becomes. Once it is back in the input box it is the person's to send.
+    automatic_text: Option<String>,
     context_epoch: u64,
     context_task: Option<JoinHandle<()>>,
     /// Tokens the server last counted, and how many turns that count covers.
@@ -596,6 +654,8 @@ impl App {
             prompt_progress: None,
             context_window: None,
             opening: session.opening,
+            opening_is_automatic: session.opening_is_automatic,
+            automatic_text: None,
             context_epoch: 0,
             context_task: None,
             measured_context: None,
@@ -687,10 +747,15 @@ impl App {
     /// Sends the message the chat opened with, once.
     pub(super) fn send_opening(&mut self) {
         let Some(text) = self.opening.take() else { return };
+        if self.opening_is_automatic {
+            // Sparkle's words are not the person's, so they stay out of the recall history.
+            self.automatic_text = Some(text.clone());
+        } else {
+            self.remember_input(&text);
+        }
         if self.busy() {
             self.queued.push(text);
         } else {
-            self.remember_input(&text);
             self.dispatch(text);
         }
     }
@@ -962,6 +1027,8 @@ impl App {
     }
 
     fn set_input(&mut self, text: &str) {
+        // Text put back in the input is the person's to send, whoever wrote it first.
+        self.automatic_text = None;
         self.input = new_input(&self.theme);
         self.input.insert_str(text);
     }
@@ -1134,7 +1201,9 @@ impl App {
         // A local server may handle one request at a time, so the reply goes first.
         self.stop_title_request();
         self.title.get_or_insert_with(|| title::from_prompt(&text));
+        let automatic = self.automatic_text.take().is_some_and(|automatic| automatic == text);
         let mut turn = Turn::new(Role::User, text);
+        turn.automatic = automatic;
         turn.attached_files = self.attached_count();
         let fragments = std::mem::take(&mut self.fragments);
         turn.context = match read {

@@ -87,6 +87,7 @@ fn session_with(
         fragments: Vec::new(),
         attachments: Vec::new(),
         opening: None,
+        opening_is_automatic: false,
         store,
         conversation_id,
         history,
@@ -1990,4 +1991,70 @@ async fn an_opening_too_large_for_the_window_asks_first() {
     assert_eq!(app.context_window, Some(2_000));
     assert_eq!(app.offer.as_ref().unwrap().name, "big.log");
     assert!(provider.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn piped_openings_are_distinct_questions_about_the_input() {
+    let mut seen = std::collections::HashSet::new();
+    for opening in PIPED_OPENINGS {
+        assert!(seen.insert(opening), "repeated: {opening}");
+        let lower = opening.to_lowercase();
+        assert!(lower.contains("pipe") || lower.contains("stdin"), "{opening}");
+    }
+    assert!(PIPED_OPENINGS.contains(&piped_opening()));
+}
+
+#[tokio::test]
+async fn sparkles_own_opening_is_marked_for_the_model_and_kept_out_of_recall() {
+    let (mut app, mut receiver, provider) = app_with(reply_events(), None);
+    app.opening = Some("What is it?".into());
+    app.opening_is_automatic = true;
+    app.fragments = vec!["FILE".into()];
+    open(&mut app, &mut receiver).await;
+    drain(&mut app, &mut receiver).await;
+
+    let sent = provider.requests.lock().unwrap()[0].messages[0].content.clone();
+    assert_eq!(sent, format!("FILE\n{OPENING_NOTE} What is it?"));
+    assert!(app.turns[0].automatic);
+    assert_eq!(app.turns[0].text, "What is it?");
+    assert!(app.input_history.is_empty());
+    // The size estimate counts the note the model reads.
+    assert_eq!(app.turns[0].wire_len(), app.turns[0].wire_text().len());
+}
+
+#[tokio::test]
+async fn an_opening_the_person_gave_is_theirs() {
+    let (mut app, mut receiver, provider) = app_with(reply_events(), None);
+    app.opening = Some("my question".into());
+    open(&mut app, &mut receiver).await;
+    drain(&mut app, &mut receiver).await;
+    assert_eq!(provider.requests.lock().unwrap()[0].messages[0].content, "my question");
+    assert!(!app.turns[0].automatic);
+    assert_eq!(app.input_history, ["my question"]);
+}
+
+#[tokio::test]
+async fn an_opening_put_back_in_the_input_becomes_the_persons() {
+    let provider = Arc::new(FakeProvider {
+        events: reply_events(),
+        queued: Mutex::new(VecDeque::new()),
+        requests: Mutex::new(Vec::new()),
+        failures: Mutex::new(VecDeque::new()),
+        window: Some(2_000),
+    });
+    let mut session = session_with(provider.clone(), None, None, Vec::new());
+    session.opening = Some("What is it?".into());
+    session.opening_is_automatic = true;
+    session.fragments = vec![Fragment { name: "big.log".into(), text: "log line\n".repeat(3_000) }];
+    let (mut app, mut receiver) = App::new(session);
+    open(&mut app, &mut receiver).await;
+    assert!(app.offer.is_some());
+
+    // Declined, the opening is back in the input; sent from there, it is the person's message.
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.fragments.clear();
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    drain(&mut app, &mut receiver).await;
+    assert!(!app.turns[0].automatic);
+    assert_eq!(provider.requests.lock().unwrap()[0].messages[0].content, "What is it?");
 }
