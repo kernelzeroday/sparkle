@@ -34,13 +34,29 @@ struct Spinner {
     enabled: bool,
     visible: bool,
     frame: u64,
+    /// When the request was sent.
+    started: Instant,
     /// Set while a local server is reading the prompt.
     progress: Option<PromptProgress>,
+    /// Bytes of reasoning so far, counted whether or not it is shown.
+    thinking_bytes: usize,
 }
 
 impl Spinner {
+    fn new(enabled: bool, started: Instant) -> Self {
+        Self { enabled, visible: false, frame: 0, started, progress: None, thinking_bytes: 0 }
+    }
+
+    /// The same reading the chat gives: what is happening, for how long, and how much thinking.
     fn label(&self) -> String {
-        self.progress.map_or_else(|| "Thinking".to_string(), |progress| progress.label())
+        if let Some(progress) = self.progress {
+            return progress.label();
+        }
+        let elapsed = seconds(self.started.elapsed());
+        match self.thinking_bytes {
+            0 => format!("Thinking  {elapsed}"),
+            bytes => format!("Thinking  {elapsed} · ~{} tokens", thinking_tokens(bytes)),
+        }
     }
 
     fn tick(&mut self) {
@@ -67,6 +83,15 @@ impl Spinner {
     }
 }
 
+fn seconds(duration: Duration) -> String {
+    format!("{:.1}s", duration.as_secs_f64())
+}
+
+/// Estimated tokens of reasoning, shortened the way the chat shortens counts.
+fn thinking_tokens(bytes: usize) -> String {
+    sparkle_core::context::compact_count(sparkle_core::context::estimate_tokens(bytes))
+}
+
 pub async fn stream_reply(
     provider: &dyn Provider,
     request: &ChatRequest,
@@ -75,8 +100,8 @@ pub async fn stream_reply(
     let mut filter = PrefillFilter::new(render.prefill.unwrap_or(""));
     let started = Instant::now();
     let stderr_is_terminal = std::io::stderr().is_terminal();
-    let mut spinner =
-        Spinner { enabled: stderr_is_terminal, visible: false, frame: 0, progress: None };
+    let mut spinner = Spinner::new(stderr_is_terminal, started);
+    let mut thinking_since: Option<Instant> = None;
     let mut outcome = Outcome::default();
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     let mut stdout = std::io::stdout();
@@ -122,6 +147,8 @@ pub async fn stream_reply(
             StreamEvent::Reasoning(text) => {
                 // With reasoning hidden the spinner keeps running, now for the model's thinking.
                 spinner.progress = None;
+                spinner.thinking_bytes += text.len();
+                thinking_since.get_or_insert_with(Instant::now);
                 outcome.reasoning.push_str(&text);
                 if !render.hide_reasoning {
                     spinner.stop();
@@ -137,7 +164,13 @@ pub async fn stream_reply(
             StreamEvent::Text(text) => {
                 spinner.stop();
                 if reasoning_open {
-                    eprintln!("\n");
+                    if stderr_is_terminal {
+                        let thought = thinking_since.map_or(Duration::ZERO, |since| since.elapsed());
+                        let tokens = thinking_tokens(spinner.thinking_bytes);
+                        eprintln!("\n\n\x1b[2mThought for {} · ~{tokens} tokens\x1b[0m\n", seconds(thought));
+                    } else {
+                        eprintln!("\n");
+                    }
                     reasoning_open = false;
                 }
                 let text = filter.push(&text);
@@ -171,10 +204,19 @@ mod tests {
 
     #[test]
     fn the_spinner_shows_prefill_progress_when_it_has_some() {
-        let mut spinner = Spinner { enabled: false, visible: false, frame: 0, progress: None };
-        assert_eq!(spinner.label(), "Thinking");
+        let mut spinner = Spinner::new(false, Instant::now());
+        assert!(spinner.label().starts_with("Thinking  0."), "{}", spinner.label());
         spinner.progress =
             Some(PromptProgress { processed: 83_000, total: 197_000, cache: 0, time_ms: 9 });
         assert_eq!(spinner.label(), "Prefilling 42% (83k/197k)");
+    }
+
+    #[test]
+    fn the_spinner_counts_thinking_like_the_chat() {
+        let mut spinner = Spinner::new(false, Instant::now() - Duration::from_millis(4_200));
+        spinner.thinking_bytes = 1_400;
+        assert_eq!(spinner.label(), "Thinking  4.2s · ~350 tokens");
+        spinner.thinking_bytes = 8_000;
+        assert!(spinner.label().ends_with("· ~2k tokens"), "{}", spinner.label());
     }
 }
