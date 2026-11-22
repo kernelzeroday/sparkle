@@ -361,18 +361,127 @@ fn draw_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(visible), inner);
 }
 
-/// What the reading of attached files in parts is doing.
-fn reading_label(app: &App, progress: Option<sparkle_core::PromptProgress>) -> String {
-    let Some(reading) = &app.reading else { return "Reading".to_string() };
-    let mut label = match reading.part {
-        Some((index, count, 1)) => format!("Reading {}: part {} of {count}", reading.name, index + 1),
-        Some((index, count, _)) => format!("Rereading the notes: part {} of {count}", index + 1),
-        None => format!("Reading {}", reading.name),
+/// Cells the reading progress bar takes.
+const READING_BAR: usize = 24;
+
+/// A bar filled for the parts done, with a lighter cell for the part being read.
+fn reading_bar(app: &App, done: usize, count: usize) -> Vec<Span<'static>> {
+    let theme = &app.theme;
+    let count = count.max(1);
+    let filled = (done * READING_BAR / count).min(READING_BAR);
+    let current = if done < count { ((done + 1) * READING_BAR / count).min(READING_BAR) } else { filled };
+    vec![
+        Span::styled("━".repeat(filled), Style::new().fg(theme.accent)),
+        Span::styled("━".repeat(current - filled), Style::new().fg(theme.muted)),
+        Span::styled("─".repeat(READING_BAR - current), Style::new().fg(theme.faint)),
+    ]
+}
+
+/// The status while attached files are read in parts: what is being read and how far it has got,
+/// the parts done and what they cost, what the model is doing with the current part, and the end
+/// of what it is thinking or writing.
+fn reading_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+    let theme = &app.theme;
+    let muted = Style::new().fg(theme.muted);
+    let faint = Style::new().fg(theme.faint);
+    let Some(reading) = &app.reading else { return vec![activity_line(app)] };
+    let (index, count, round) = reading.part.unwrap_or((0, 0, 1));
+
+    let title = if round > 1 {
+        format!("Rereading the notes on {}", reading.name)
+    } else {
+        format!("Reading {}", reading.name)
     };
-    if let Some(progress) = progress {
-        label.push_str(&format!(" · {}", progress.label()));
+    let mut first = Vec::new();
+    if app.animations {
+        first.push(Span::styled(format!(" {} ", anim::spinner(app.frame)), Style::new().fg(theme.accent)));
+        first.extend(anim::shimmer(&title, app.frame, theme.shimmer_low, theme.shimmer_high));
+    } else {
+        first.push(Span::styled(format!(" {} {title}", app.icons.thinking), muted));
     }
-    label
+    let elapsed = app.started.map_or(0, |start| start.elapsed().as_millis() as u64);
+    let mut detail = String::new();
+    if count > 0 {
+        detail.push_str(&format!("  part {} of {count}", index + 1));
+        if round > 1 {
+            detail.push_str(&format!(", round {round}"));
+        }
+        detail.push_str(" ·");
+    }
+    detail.push_str(&format!(" {} · esc to stop", seconds(elapsed)));
+    first.push(Span::styled(detail, muted));
+
+    let mut second = vec![Span::raw("   ")];
+    second.extend(reading_bar(app, reading.done, count));
+    let mut facts = vec![format!("{}/{} parts", reading.done, count.max(1))];
+    if reading.notes_bytes > 0 {
+        facts.push(format!("notes ~{} tok", compact_count(estimate_tokens(reading.notes_bytes))));
+    }
+    let usage = reading.usage;
+    if usage.input_tokens + usage.output_tokens > 0 {
+        facts.push(format!(
+            "{} in / {} out",
+            compact_count(usage.input_tokens),
+            compact_count(usage.output_tokens)
+        ));
+    }
+    second.push(Span::styled(format!("  {}", facts.join(" · ")), muted));
+
+    let part_time = reading.part_started.map_or(0, |start| start.elapsed().as_millis() as u64);
+    let (step, style) = if let Some(retry) = &reading.retry {
+        (retry.clone(), Style::new().fg(theme.error))
+    } else if reading.writing_bytes > 0 {
+        let tokens = compact_count(estimate_tokens(reading.writing_bytes));
+        (format!("Writing notes · ~{tokens} tokens"), Style::new().fg(theme.text))
+    } else if reading.thinking_bytes > 0 {
+        let tokens = compact_count(estimate_tokens(reading.thinking_bytes));
+        (format!("Thinking · ~{tokens} tokens"), Style::new().fg(theme.text))
+    } else if let Some(progress) = app.prompt_progress {
+        (progress.label(), Style::new().fg(theme.text))
+    } else {
+        ("Sending the part".to_string(), muted)
+    };
+    let third = vec![
+        Span::styled(format!("   {} ", app.icons.thinking), faint),
+        Span::styled(step, style),
+        Span::styled(format!("  {}", seconds(part_time)), muted),
+    ];
+
+    // The newest words matter most, so a tail too long for the line loses its start.
+    let room = usize::from(width).saturating_sub(6);
+    let tail = &reading.tail;
+    let shown = if tail.width() <= room {
+        tail.clone()
+    } else {
+        let mut kept: Vec<char> = Vec::new();
+        let mut used = 1;
+        for character in tail.chars().rev() {
+            used += character.width().unwrap_or(0);
+            if used > room {
+                break;
+            }
+            kept.push(character);
+        }
+        let kept: String = kept.into_iter().rev().collect();
+        // Start at a whole word rather than the end of a cut one.
+        let start = kept.find(' ').filter(|space| *space < 24).map_or(0, |space| space + 1);
+        format!("…{}", &kept[start..])
+    };
+    let fourth = Line::from(Span::styled(
+        format!("   › {shown}"),
+        faint.add_modifier(Modifier::ITALIC),
+    ));
+
+    vec![Line::from(first), Line::from(second), Line::from(third), fourth]
+}
+
+/// The lines between the transcript and the input.
+fn activity_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+    if app.phase == Phase::Reading && app.offer.is_none() {
+        reading_lines(app, width)
+    } else {
+        vec![activity_line(app)]
+    }
 }
 
 fn activity_line(app: &App) -> Line<'static> {
@@ -404,7 +513,7 @@ fn activity_line(app: &App) -> Line<'static> {
             _ if retry.is_some() => retry.clone().unwrap_or_default(),
             (Phase::Compacting, Some(progress)) => format!("Compacting: {}", progress.label()),
             (Phase::Compacting, None) => "Compacting".to_string(),
-            (Phase::Reading, progress) => reading_label(app, progress),
+            (Phase::Reading, _) => "Reading".to_string(),
             (Phase::Waiting, Some(progress)) => progress.label(),
             (Phase::Waiting, None) => "Connecting".to_string(),
             (Phase::Thinking, _) => "Thinking".to_string(),
@@ -550,10 +659,11 @@ fn input_rows(input: &TextArea<'_>, width: u16) -> u16 {
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     let input_lines = input_rows(&app.input, frame.area().width);
+    let activity_text = activity_lines(app, frame.area().width);
     let [transcript, queue, activity, input, status] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(queue_rows(app)),
-        Constraint::Length(1),
+        Constraint::Length(activity_text.len() as u16),
         Constraint::Length(input_lines + 2),
         Constraint::Length(1),
     ])
@@ -561,7 +671,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
 
     draw_transcript(frame, transcript, app);
     frame.render_widget(Paragraph::new(queue_lines(app, queue.width)), queue);
-    frame.render_widget(Paragraph::new(activity_line(app)), activity);
+    frame.render_widget(Paragraph::new(activity_text), activity);
     frame.render_widget(&app.input, input);
     frame.render_widget(Paragraph::new(status_line(app, status.width)), status);
     if let Some(picker) = &app.picker {
@@ -1294,6 +1404,48 @@ mod tests {
         enter(&mut app);
         drain(&mut app, &mut receiver).await;
         (app, receiver, provider)
+    }
+
+    #[tokio::test]
+    async fn reading_in_parts_shows_progress_cost_step_and_the_latest_words() {
+        let (mut app, _receiver, _provider) = app_with(Vec::new(), None);
+        app.phase = Phase::Reading;
+        app.started = Some(std::time::Instant::now());
+        app.reading = Some(crate::app::Reading {
+            name: "big.log".into(),
+            part: Some((2, 7, 1)),
+            part_started: Some(std::time::Instant::now()),
+            done: 2,
+            notes_bytes: 4_800,
+            usage: sparkle_core::Usage { input_tokens: 38_000, output_tokens: 1_100 },
+            ..Default::default()
+        });
+        app.prompt_progress =
+            Some(PromptProgress { processed: 2_100, total: 5_000, cache: 0, time_ms: 40 });
+        let lines: Vec<String> = activity_lines(&app, 100).iter().map(text).collect();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].contains("Reading big.log") && lines[0].contains("part 3 of 7"), "{lines:?}");
+        assert!(lines[0].contains("esc to stop"));
+        assert!(lines[1].contains("2/7 parts · notes ~1.2k tok · 38k in / 1.1k out"), "{lines:?}");
+        assert!(lines[2].contains("Prefilling 42%"), "{lines:?}");
+
+        let reading = app.reading.as_mut().unwrap();
+        reading.thinking_bytes = 400;
+        reading.tail = format!("start {} the newest words", "x".repeat(300));
+        let lines: Vec<String> = activity_lines(&app, 60).iter().map(text).collect();
+        assert!(lines[2].contains("Thinking · ~100 tokens"), "{lines:?}");
+        assert!(lines[3].ends_with("the newest words"), "{lines:?}");
+        assert!(lines[3].contains('…') && !lines[3].contains("start"));
+        assert!(lines[3].width() <= 60);
+
+        app.reading.as_mut().unwrap().writing_bytes = 80;
+        let lines: Vec<String> = activity_lines(&app, 100).iter().map(text).collect();
+        assert!(lines[2].contains("Writing notes · ~20 tokens"), "{lines:?}");
+
+        app.reading.as_mut().unwrap().part = Some((0, 2, 2));
+        let lines: Vec<String> = activity_lines(&app, 100).iter().map(text).collect();
+        assert!(lines[0].contains("Rereading the notes on big.log"), "{lines:?}");
+        assert!(lines[0].contains("round 2"), "{lines:?}");
     }
 
     #[tokio::test]

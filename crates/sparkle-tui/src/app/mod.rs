@@ -152,12 +152,47 @@ pub struct Offer {
 }
 
 /// Files being read in parts ahead of the message they go with.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reading {
     pub text: String,
     pub name: String,
     /// The part being read: index from zero, count, and round from one.
     pub part: Option<(usize, usize, usize)>,
+    /// When the current part was sent.
+    pub part_started: Option<Instant>,
+    /// Bytes of thinking and of notes so far on the current part.
+    pub thinking_bytes: usize,
+    pub writing_bytes: usize,
+    /// The end of what the model is thinking or writing about the current part, on one line.
+    pub tail: String,
+    /// Parts finished this round, and the size of their notes together.
+    pub done: usize,
+    pub notes_bytes: usize,
+    /// Tokens every part so far has cost.
+    pub usage: Usage,
+    /// Why the current part is being sent again, while it is.
+    pub retry: Option<String>,
+}
+
+/// How much of the latest thinking or notes the reading status keeps to show.
+const READING_TAIL_CHARS: usize = 400;
+
+impl Reading {
+    /// Adds streamed text to the tail, on one line, keeping only its end.
+    fn push_tail(&mut self, text: &str) {
+        for character in text.chars() {
+            let character = if character.is_whitespace() { ' ' } else { character };
+            if character == ' ' && (self.tail.is_empty() || self.tail.ends_with(' ')) {
+                continue;
+            }
+            self.tail.push(character);
+        }
+        let excess = self.tail.chars().count().saturating_sub(READING_TAIL_CHARS);
+        if excess > 0 {
+            let start = self.tail.char_indices().nth(excess).map_or(0, |(index, _)| index);
+            self.tail.drain(..start);
+        }
+    }
 }
 
 #[derive(Default)]

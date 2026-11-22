@@ -1886,3 +1886,52 @@ async fn a_file_that_fits_is_sent_whole() {
     assert!(app.offer.is_none());
     assert_eq!(provider.requests.lock().unwrap()[0].messages[0].content, "small\nhi");
 }
+
+#[test]
+fn the_reading_tail_is_one_line_and_keeps_only_the_end() {
+    let mut reading = Reading::default();
+    reading.push_tail("  first\n\nline\t");
+    reading.push_tail(" second ");
+    assert_eq!(reading.tail, "first line second ");
+    reading.push_tail(&"y".repeat(1_000));
+    assert_eq!(reading.tail.chars().count(), READING_TAIL_CHARS);
+    assert!(reading.tail.ends_with('y'));
+}
+
+#[tokio::test]
+async fn reading_progress_is_tracked_part_by_part() {
+    use sparkle_core::digest::Progress;
+    let (mut app, mut receiver, provider) = oversized(reply_events());
+    let parts = sparkle_core::digest::part_count(&app.fragments[0].text, 2_000);
+    for _ in 0..parts {
+        provider.queue(vec![
+            StreamEvent::Reasoning("hmm".into()),
+            StreamEvent::Text("the note".into()),
+            StreamEvent::Usage(Usage { input_tokens: 100, output_tokens: 5 }),
+        ]);
+    }
+    say(&mut app, &mut receiver, "why?").await;
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+
+    let mut seen_thinking = false;
+    while app.phase == Phase::Reading {
+        let message = receiver.recv().await.unwrap();
+        let finished = matches!(message.payload, Payload::ReadingProgress(Progress::Done { .. }));
+        let thinking = matches!(message.payload, Payload::ReadingProgress(Progress::Thinking(_)));
+        app.on_stream(message);
+        let Some(reading) = &app.reading else { break };
+        if thinking {
+            seen_thinking = true;
+            assert_eq!(reading.tail, "hmm");
+            assert_eq!(reading.thinking_bytes, 3);
+        }
+        if finished {
+            assert_eq!(reading.tail, "the note");
+            assert!(reading.done >= 1);
+            assert_eq!(reading.usage.input_tokens, 100 * reading.done as u64);
+        }
+    }
+    assert!(seen_thinking);
+    drain(&mut app, &mut receiver).await;
+    assert_eq!(app.turns[0].read_in_parts, parts);
+}

@@ -187,7 +187,7 @@ impl App {
         self.retrying = None;
         self.generation += 1;
         self.phase = Phase::Reading;
-        self.reading = Some(Reading { text: offer.text.clone(), name: offer.name.clone(), part: None });
+        self.reading = Some(Reading { text: offer.text.clone(), name: offer.name.clone(), ..Reading::default() });
 
         let generation = self.generation;
         let sender = self.sender.clone();
@@ -219,10 +219,46 @@ impl App {
         let Some(reading) = &mut self.reading else { return };
         match payload {
             Payload::ReadingProgress(Progress::Part { index, count, round }) => {
+                if index == 0 {
+                    // A new round reads the notes, so its count starts again.
+                    reading.done = 0;
+                    reading.notes_bytes = 0;
+                }
                 reading.part = Some((index, count, round));
+                reading.part_started = Some(Instant::now());
+                reading.thinking_bytes = 0;
+                reading.writing_bytes = 0;
+                reading.tail.clear();
+                reading.retry = None;
                 self.prompt_progress = None;
             }
             Payload::ReadingProgress(Progress::Prompt(progress)) => self.prompt_progress = Some(progress),
+            Payload::ReadingProgress(Progress::Thinking(text)) => {
+                reading.thinking_bytes += text.len();
+                reading.retry = None;
+                reading.push_tail(&text);
+                self.prompt_progress = None;
+            }
+            Payload::ReadingProgress(Progress::Writing(text)) => {
+                // The notes take over from the thinking that led to them.
+                if reading.writing_bytes == 0 {
+                    reading.tail.clear();
+                }
+                reading.writing_bytes += text.len();
+                reading.retry = None;
+                reading.push_tail(&text);
+                self.prompt_progress = None;
+            }
+            Payload::ReadingProgress(Progress::Done { note_bytes, usage }) => {
+                reading.done += 1;
+                reading.notes_bytes += note_bytes;
+                reading.usage.input_tokens += usage.input_tokens;
+                reading.usage.output_tokens += usage.output_tokens;
+            }
+            Payload::ReadingProgress(Progress::Retrying { attempt, reason }) => {
+                reading.retry = Some(format!("Sending the part again ({attempt}): {reason}"));
+                self.prompt_progress = None;
+            }
             Payload::Read(Ok(read)) => {
                 let Some(reading) = self.stop_reading() else { return };
                 self.total_usage.input_tokens += read.usage.input_tokens;

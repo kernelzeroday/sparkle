@@ -118,12 +118,20 @@ pub fn stand_in(name: &str, document_bytes: usize, parts: usize, notes: &[String
 }
 
 /// What the reading is doing, for showing progress.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Progress {
     /// Starting part `index` (from zero) of `count`, in reading round `round` (from one).
     Part { index: usize, count: usize, round: usize },
     /// The server's progress through the current part.
     Prompt(PromptProgress),
+    /// More of the model's thinking about the current part.
+    Thinking(String),
+    /// More of the notes on the current part.
+    Writing(String),
+    /// The current part is done: how long its notes are, and what it cost.
+    Done { note_bytes: usize, usage: Usage },
+    /// The current part failed for a passing reason and is being sent again.
+    Retrying { attempt: u32, reason: String },
 }
 
 /// The finished reading.
@@ -224,8 +232,12 @@ impl Reading<'_> {
                         StreamEvent::Text(text) => {
                             started = true;
                             reply.push_str(&text);
+                            progress(Progress::Writing(text));
                         }
-                        StreamEvent::Reasoning(_) => started = true,
+                        StreamEvent::Reasoning(text) => {
+                            started = true;
+                            progress(Progress::Thinking(text));
+                        }
                         StreamEvent::Usage(used) => usage = used,
                         StreamEvent::Finished(reason) => truncated = reason == "length",
                         StreamEvent::PromptProgress(_) => {}
@@ -237,6 +249,7 @@ impl Reading<'_> {
             match result {
                 Err(error) if !started && error.is_transient() && attempt < PART_RETRIES => {
                     attempt += 1;
+                    progress(Progress::Retrying { attempt, reason: error.to_string() });
                     tokio::time::sleep(std::time::Duration::from_millis(500 << attempt)).await;
                 }
                 Err(error) => return Err(error.to_string()),
@@ -245,6 +258,7 @@ impl Reading<'_> {
                         .ok_or("the model returned no notes")?;
                     // Notes cut off by the token limit are still worth more than nothing.
                     let note = if truncated { format!("{note}\n[notes cut off]") } else { note };
+                    progress(Progress::Done { note_bytes: note.len(), usage });
                     return Ok((note, usage));
                 }
             }
@@ -356,6 +370,9 @@ mod tests {
         assert_eq!(digest.rounds, 1);
         assert_eq!(digest.usage, Usage { input_tokens: 10 * count as u64, output_tokens: 2 * count as u64 });
         assert_eq!(seen[0], Progress::Part { index: 0, count, round: 1 });
+        assert_eq!(seen[1], Progress::Writing("short note".into()));
+        let usage = Usage { input_tokens: 10, output_tokens: 2 };
+        assert_eq!(seen[2], Progress::Done { note_bytes: 10, usage });
         assert!(digest.text.contains("short note"));
         assert!(digest.text.len() < document.len());
     }

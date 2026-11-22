@@ -245,13 +245,33 @@ async fn read_large_input(
         window,
         other_tokens,
     };
+    let (mut part, mut thinking, mut writing) = (String::new(), 0, 0);
     let result = reading
         .run(&name, &document, |progress| {
-            if let (true, digest::Progress::Part { index, count, round }) = (live, progress) {
-                let again = if round > 1 { " (reading the notes again)" } else { "" };
-                eprint!("\r\x1b[2KReading part {} of {count}{again}", index + 1);
-                let _ = std::io::stderr().flush();
+            if !live {
+                return;
             }
+            let step = match progress {
+                digest::Progress::Part { index, count, round } => {
+                    let again = if round > 1 { ", reading the notes again" } else { "" };
+                    part = format!("Reading part {} of {count}{again}", index + 1);
+                    (thinking, writing) = (0, 0);
+                    String::new()
+                }
+                digest::Progress::Prompt(prompt) => format!(" · {}", prompt.label()),
+                digest::Progress::Thinking(text) => {
+                    thinking += text.len();
+                    format!(" · thinking ~{} tokens", context::compact_count(estimate_tokens(thinking)))
+                }
+                digest::Progress::Writing(text) => {
+                    writing += text.len();
+                    format!(" · writing notes ~{} tokens", context::compact_count(estimate_tokens(writing)))
+                }
+                digest::Progress::Retrying { attempt, .. } => format!(" · sending it again ({attempt})"),
+                digest::Progress::Done { .. } => return,
+            };
+            eprint!("\r\x1b[2K{part}{step}");
+            let _ = std::io::stderr().flush();
         })
         .await;
     if live {
