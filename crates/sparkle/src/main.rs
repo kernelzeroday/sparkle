@@ -10,9 +10,11 @@ use clap::{CommandFactory, Parser};
 use sparkle_core::config::{ModelEntry, Paths, Registry};
 use sparkle_core::context::{self, estimate_tokens};
 use sparkle_core::library::{self, Loaded};
-use sparkle_core::{Attachment, ChatRequest, Message, Options, Provider, Role, extract, personas, schema};
+use sparkle_core::{
+    Attachment, ChatRequest, Message, Options, Provider, Role, digest, extract, personas, schema,
+};
 use sparkle_store::{NewMessage, Store, StoredMessage};
-use sparkle_tui::{ChatSession, Icons, ResolvedModel, Theme};
+use sparkle_tui::{ChatSession, Fragment, Icons, ResolvedModel, Theme};
 use serde_json::{Value, json};
 
 use cli::{ChatArgs, Cli, Command, LogsAction, ModelArgs, PromptArgs, PromptsAction};
@@ -198,6 +200,71 @@ async fn warn_about_context(context: &RunContext, messages: &[Message]) {
     }
 }
 
+/// Reads piped input and fragments in parts when they would leave too little of the context
+/// window for a reply, and hands back notes on them in their place. Anything that fits, or a
+/// window the server does not report, leaves them as they were.
+async fn read_large_input(
+    context: &RunContext,
+    args: &PromptArgs,
+    piped: Option<String>,
+) -> Result<(Vec<String>, Option<String>)> {
+    let mut parts: Vec<&str> = context.fragments.iter().map(String::as_str).collect();
+    parts.extend(piped.as_deref());
+    let document = parts.join("\n");
+    if document.len() < CONTEXT_CHECK_BYTES {
+        return Ok((context.fragments.clone(), piped));
+    }
+    let lookup = tokio::time::timeout(CONTEXT_LOOKUP, context.provider.context_window()).await;
+    let Ok(Some(window)) = lookup else { return Ok((context.fragments.clone(), piped)) };
+    let other_bytes = context.system.as_ref().map_or(0, String::len)
+        + context.history.iter().map(|message| message.content.len()).sum::<usize>()
+        + args.prompt.as_ref().map_or(0, String::len);
+    let other_tokens = estimate_tokens(other_bytes);
+    if !digest::needs_parts(document.len(), other_tokens, window) {
+        return Ok((context.fragments.clone(), piped));
+    }
+
+    let name = match (context.fragments.len(), piped.is_some()) {
+        (0, _) => "the piped input".to_string(),
+        (_, true) => "the piped input and attached files".to_string(),
+        _ => args.model.fragments.join(", "),
+    };
+    let count = digest::part_count(&document, window);
+    eprintln!(
+        "{name} ({}) is too large for the {}-token context window, so it will be read in {count} \
+         parts and notes on it sent instead",
+        context::size_label(document.len()),
+        context::compact_count(window),
+    );
+    let live = std::io::stderr().is_terminal();
+    let reading = digest::Reading {
+        provider: context.provider.as_ref(),
+        model: &context.model.wire_name,
+        options: &context.options,
+        request: args.prompt.as_deref().unwrap_or(""),
+        window,
+        other_tokens,
+    };
+    let result = reading
+        .run(&name, &document, |progress| {
+            if let (true, digest::Progress::Part { index, count, round }) = (live, progress) {
+                let again = if round > 1 { " (reading the notes again)" } else { "" };
+                eprint!("\r\x1b[2KReading part {} of {count}{again}", index + 1);
+                let _ = std::io::stderr().flush();
+            }
+        })
+        .await;
+    if live {
+        eprint!("\r\x1b[2K");
+    }
+    let digest = result.map_err(|error| anyhow!("could not read {name} in parts: {error}"))?;
+    if args.usage {
+        let usage = digest.usage;
+        eprintln!("Reading in parts used {} input, {} output tokens", usage.input_tokens, usage.output_tokens);
+    }
+    Ok((vec![digest.text], None))
+}
+
 /// Puts system fragments before the system prompt, separated by blank lines, as Python llm does.
 fn combine_system(fragments: &[String], system: Option<&str>) -> Option<String> {
     let parts: Vec<&str> = fragments
@@ -318,7 +385,8 @@ async fn run_prompt(args: PromptArgs) -> Result<()> {
     let piped = (!wants_stdin_attachment && !stdin_bytes.is_empty())
         .then(|| String::from_utf8_lossy(&stdin_bytes).into_owned());
 
-    let prompt = compose_prompt(&context.fragments, piped.as_deref(), args.prompt.as_deref());
+    let (fragments, piped) = read_large_input(&context, &args, piped).await?;
+    let prompt = compose_prompt(&fragments, piped.as_deref(), args.prompt.as_deref());
     if prompt.trim().is_empty() && attachments.is_empty() {
         bail!("no prompt given. Pass one as an argument or pipe it in");
     }
@@ -428,7 +496,12 @@ async fn run_chat(args: ChatArgs) -> Result<()> {
         persona: context.persona,
         options: context.options,
         prefill: args.model.prefill.clone(),
-        fragments: context.fragments,
+        fragments: context
+            .fragments
+            .into_iter()
+            .zip(&args.model.fragments)
+            .map(|(text, path)| Fragment { name: path.clone(), text })
+            .collect(),
         store: (!args.model.no_log).then_some(context.store),
         conversation_id: context.conversation_id,
         history: context.history,

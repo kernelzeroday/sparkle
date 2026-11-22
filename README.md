@@ -56,7 +56,17 @@ Replies go to stdout. Reasoning and animation go to stderr, so pipes receive onl
 | `ctrl+c` or `ctrl+d` twice | Exit, when the input is empty |
 
 Commands: `/help`, `/new`, `/model`, `/effort`, `/persona`, `/prompts`, `/system`, `/prefill`,
-`/retry`, `/edit`, `/compact`, `/journal`, `/quit`.
+`/attach`, `/retry`, `/edit`, `/compact`, `/journal`, `/quit`.
+
+`/attach PATH` (or `/load PATH`) adds a file to your next message; tab completes the path. Text
+files go in as a named block, and images, PDFs and audio as attachments. `/attach` alone lists what
+is attached and `/attach clear` drops it.
+
+When attached text, `-f` files or piped input would leave too little of the context window for a
+reply, sparkle reads it in parts: the model writes notes on each part with your message in view,
+and the notes are sent in place of the file. The chat asks first (enter to read it, esc to keep
+editing); a one-shot `cat big.log | sparkle "why did it crash?"` does it straight away and reports
+progress on stderr.
 
 `/compact [summary|handoff|shake|trim] [FOCUS]` inserts an inline compaction divider to free
 context while keeping earlier messages visible in the scrollback (press `ctrl+o` to expand or

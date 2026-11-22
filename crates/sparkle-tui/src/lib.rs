@@ -26,7 +26,7 @@ use crossterm::terminal::{SetTitle, supports_keyboard_enhancement};
 use ratatui::DefaultTerminal;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-pub use app::{App, ChatSession, ResolvedModel, Resolver};
+pub use app::{App, ChatSession, Fragment, ResolvedModel, Resolver};
 pub use theme::{Icons, Theme};
 
 use app::Action;

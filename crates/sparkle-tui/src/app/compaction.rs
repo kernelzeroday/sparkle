@@ -87,7 +87,11 @@ impl App {
             }
             Payload::Failed(error) => self.finish_compaction(Err(error)),
             Payload::Ended => self.finish_compaction(Ok(())),
-            Payload::Title(_) | Payload::ContextWindow(_) | Payload::Retrying(_) => {}
+            Payload::Title(_)
+            | Payload::ContextWindow(_)
+            | Payload::Retrying(_)
+            | Payload::ReadingProgress(_)
+            | Payload::Read(_) => {}
         }
     }
 

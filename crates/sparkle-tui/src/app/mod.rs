@@ -1,6 +1,7 @@
 //! Chat state and behaviour, independent of the real terminal.
 
 mod commands;
+mod attach;
 mod compaction;
 mod picker;
 mod stream;
@@ -19,6 +20,7 @@ use unicode_width::UnicodeWidthStr;
 use futures_util::StreamExt;
 use sparkle_core::compact;
 use sparkle_core::context::{self, Fit, estimate_tokens};
+use sparkle_core::digest;
 use sparkle_core::journal::{self, Journal, Opening};
 use sparkle_core::setting;
 use sparkle_core::library;
@@ -46,6 +48,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/prompts", "Browse system prompts: /prompts [NAME|off|default|file]"),
     ("/system", "Set the system prompt: /system TEXT"),
     ("/prefill", "Start the next reply with: /prefill TEXT"),
+    ("/attach", "Add a file to the next message: /attach PATH|clear"),
     ("/retry", "Regenerate the last reply"),
     ("/edit", "Edit the last reply in $EDITOR"),
     ("/compact", "Compact earlier messages: /compact [summary|handoff|shake|trim] [FOCUS]"),
@@ -87,7 +90,7 @@ pub struct ChatSession {
     pub options: Options,
     pub prefill: Option<String>,
     /// File contents sent ahead of the first message.
-    pub fragments: Vec<String>,
+    pub fragments: Vec<Fragment>,
     pub store: Option<Store>,
     pub conversation_id: Option<String>,
     pub history: Vec<StoredMessage>,
@@ -116,6 +119,47 @@ pub struct ChatSession {
     pub default_prompt_file: Option<PathBuf>,
 }
 
+/// A text file waiting to go out with the next message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fragment {
+    /// How the file is named to the person, and to the model when it is read in parts.
+    pub name: String,
+    /// What the model receives.
+    pub text: String,
+}
+
+impl From<String> for Fragment {
+    fn from(text: String) -> Self {
+        Self { name: "the attached file".into(), text }
+    }
+}
+
+impl From<&str> for Fragment {
+    fn from(text: &str) -> Self {
+        text.to_string().into()
+    }
+}
+
+/// A message held back because its files will not fit the context window, waiting for the
+/// person to agree to have them read in parts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub text: String,
+    pub name: String,
+    pub bytes: usize,
+    pub parts: usize,
+    other_tokens: u64,
+}
+
+/// Files being read in parts ahead of the message they go with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reading {
+    pub text: String,
+    pub name: String,
+    /// The part being read: index from zero, count, and round from one.
+    pub part: Option<(usize, usize, usize)>,
+}
+
 #[derive(Default)]
 pub struct Turn {
     pub role: Option<Role>,
@@ -124,6 +168,8 @@ pub struct Turn {
     pub context: String,
     pub attachments: Vec<Attachment>,
     pub attached_files: usize,
+    /// How many parts the attached files were read in, when they were too large to send whole.
+    pub read_in_parts: usize,
     pub reasoning: String,
     pub model: String,
     pub error: Option<String>,
@@ -233,6 +279,8 @@ pub enum Phase {
     Thinking,
     Writing,
     Compacting,
+    /// Reading attached files in parts before the message goes out.
+    Reading,
 }
 
 /// A `/compact` request on its way back from the model.
@@ -264,6 +312,10 @@ pub enum Payload {
     Ended,
     Title(String),
     ContextWindow(u64),
+    /// How far the reading of attached files in parts has got.
+    ReadingProgress(digest::Progress),
+    /// The notes that stand in for files read in parts, or why they could not be made.
+    Read(Result<digest::Digest, String>),
 }
 
 #[derive(Debug)]
@@ -319,7 +371,13 @@ pub struct App {
     pub persona: Option<String>,
     pub options: Options,
     pub prefill: Option<String>,
-    pub fragments: Vec<String>,
+    pub fragments: Vec<Fragment>,
+    /// Images, PDFs and audio waiting to go out with the next message.
+    pub attachments: Vec<Attachment>,
+    /// A message waiting for the person to agree to its files being read in parts.
+    pub offer: Option<Offer>,
+    /// Files being read in parts.
+    pub reading: Option<Reading>,
     store: Option<Store>,
     pub conversation_id: Option<String>,
     pub turns: Vec<Turn>,
@@ -468,6 +526,9 @@ impl App {
             options: session.options,
             prefill: session.prefill,
             fragments: session.fragments,
+            attachments: Vec::new(),
+            offer: None,
+            reading: None,
             store: session.store,
             conversation_id: session.conversation_id,
             turns,
@@ -561,6 +622,16 @@ impl App {
         }));
     }
 
+    /// Bytes of text attached for the next message.
+    pub fn attached_bytes(&self) -> usize {
+        self.fragments.iter().map(|fragment| fragment.text.len()).sum()
+    }
+
+    /// Files attached for the next message, text and otherwise.
+    pub fn attached_count(&self) -> usize {
+        self.fragments.len() + self.attachments.len()
+    }
+
     /// Index of the latest compaction boundary in `self.turns`, or `0` if none has run.
     pub(super) fn active_turns_start(&self) -> usize {
         self.turns.iter().rposition(|turn| turn.summary).unwrap_or(0)
@@ -578,7 +649,7 @@ impl App {
             .filter(|turn| turn.role.is_some())
             .map(Turn::wire_len)
             .sum();
-        pending += self.fragments.iter().map(String::len).sum::<usize>();
+        pending += self.attached_bytes();
         pending += self.prefill.as_ref().map_or(0, String::len);
         if self.measured_context.is_none() {
             pending += self.system.as_ref().map_or(0, String::len) + self.added_system_len();
@@ -590,7 +661,7 @@ impl App {
     pub fn tokens_with_prompt(&self, prompt_bytes: usize) -> u64 {
         let turns: usize =
             self.turns.iter().filter(|turn| turn.role.is_some()).map(Turn::wire_len).sum();
-        let fragments: usize = self.fragments.iter().map(String::len).sum();
+        let fragments = self.attached_bytes();
         let prefill = self.prefill.as_ref().map_or(0, String::len);
         estimate_tokens(prompt_bytes + self.added_system_len() + turns + fragments + prefill)
     }
@@ -608,6 +679,9 @@ impl App {
                 Some(Picker { path: Some(path), .. }) => path.push_str(text.trim()),
                 Some(picker) => picker.push_filter(text.trim()),
                 None => {
+                    if let Some(offer) = self.offer.take() {
+                        self.answer_offer(offer, false);
+                    }
                     self.input.insert_str(text);
                 }
             },
@@ -742,6 +816,10 @@ impl App {
             self.on_picker_key(key);
             return;
         }
+        if let Some(offer) = self.offer.take() {
+            self.answer_offer(offer, key.code == KeyCode::Enter);
+            return;
+        }
         match key.code {
             KeyCode::Char('c') if control => {
                 if self.busy() {
@@ -769,6 +847,7 @@ impl App {
             KeyCode::Char('j') if control => self.input.insert_newline(),
             KeyCode::BackTab => self.cycle_effort(),
             KeyCode::Tab if self.typing_command().is_some() => self.complete_command(),
+            KeyCode::Tab if self.typing_attach_path().is_some() => self.complete_attach_path(),
             KeyCode::Esc if self.busy() => self.cancel(),
             KeyCode::Enter if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
                 self.input.insert_newline();
@@ -862,7 +941,7 @@ impl App {
 
     /// Sends queued messages in order until one starts a reply.
     fn run_queued(&mut self) {
-        while !self.busy() && !self.queued.is_empty() {
+        while !self.busy() && self.offer.is_none() && !self.queued.is_empty() {
             let text = self.queued.remove(0);
             self.dispatch(text);
         }
@@ -969,12 +1048,30 @@ impl App {
     }
 
     fn send(&mut self, text: String) {
+        if let Some(offer) = self.parts_offer(&text) {
+            self.offer = Some(offer);
+            return;
+        }
+        self.send_now(text, None);
+    }
+
+    /// Sends a message with whatever is attached, or with the notes that stand in for the
+    /// attached text when it was read in parts.
+    fn send_now(&mut self, text: String, read: Option<digest::Digest>) {
         // A local server may handle one request at a time, so the reply goes first.
         self.stop_title_request();
         self.title.get_or_insert_with(|| title::from_prompt(&text));
         let mut turn = Turn::new(Role::User, text);
-        turn.attached_files = self.fragments.len();
-        turn.context = std::mem::take(&mut self.fragments).join("\n");
+        turn.attached_files = self.attached_count();
+        let fragments = std::mem::take(&mut self.fragments);
+        turn.context = match read {
+            Some(read) => {
+                turn.read_in_parts = read.parts;
+                read.text
+            }
+            None => fragments.into_iter().map(|fragment| fragment.text).collect::<Vec<_>>().join("\n"),
+        };
+        turn.attachments = std::mem::take(&mut self.attachments);
         turn.parent_id = self.tip_id();
         self.persist_user(&mut turn);
         self.turns.push(turn);
@@ -1085,7 +1182,10 @@ impl App {
                 }
             };
             let content = turn.stored_text();
-            let message = NewMessage::plain(turn.parent_id.as_deref(), Role::User, &content);
+            let message = NewMessage {
+                attachments: &turn.attachments,
+                ..NewMessage::plain(turn.parent_id.as_deref(), Role::User, &content)
+            };
             store.append(&conversation, message)
         })();
         match result {

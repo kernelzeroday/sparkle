@@ -999,3 +999,28 @@ fn an_invalid_config_is_reported_before_the_screen_opens() {
     assert!(tui.raw().contains("config.toml"), "{}", tui.raw());
     assert!(!tui.raw().contains("\x1b[?1049h"), "the alternate screen should not open");
 }
+
+// Attached files
+
+#[test]
+fn an_attached_file_too_large_for_the_window_is_read_in_parts_after_asking() {
+    let harness = Harness::new();
+    no_smart_titles(&harness);
+    let log = harness.write_file("big.log", &"a line of a very long log\n".repeat(4_000));
+    let mut tui = Tui::open(&harness, &[]);
+    tui.wait_for("Context window: 8k tokens");
+    tui.command(&format!("/attach {log}"));
+    tui.wait_for("so it will be read in");
+    tui.send("what went wrong?\r");
+    tui.wait_for("enter: read it in");
+    assert!(harness.chat_requests().is_empty());
+
+    tui.send("\r");
+    tui.wait_for("read in");
+    tui.wait_for("Hello world");
+    tui.wait_gone("esc to stop");
+    let sent = contents(&harness.last_body());
+    assert!(sent.last().unwrap().starts_with("[sparkle: big.log (~"), "{sent:?}");
+    assert!(harness.chat_requests().len() > 2);
+    tui.quit();
+}

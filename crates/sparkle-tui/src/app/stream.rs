@@ -124,6 +124,10 @@ impl App {
             self.on_compaction(message.payload);
             return;
         }
+        if self.phase == Phase::Reading {
+            self.on_reading(message.payload);
+            return;
+        }
         match message.payload {
             Payload::Event(event) => self.on_event(event),
             Payload::Failed(error) => {
@@ -133,7 +137,11 @@ impl App {
                 self.finish();
             }
             Payload::Ended => self.finish(),
-            Payload::Title(_) | Payload::ContextWindow(_) | Payload::Retrying(_) => {}
+            Payload::Title(_)
+            | Payload::ContextWindow(_)
+            | Payload::Retrying(_)
+            | Payload::ReadingProgress(_)
+            | Payload::Read(_) => {}
         }
     }
 
@@ -187,6 +195,12 @@ impl App {
         }
         if let Some(task) = self.task.take() {
             task.abort();
+        }
+        if let Some(reading) = self.stop_reading() {
+            self.set_input(&reading.text);
+            self.notice = Some(format!("Stopped reading {}. Nothing was sent", reading.name));
+            self.restore_queued();
+            return;
         }
         if self.stop_compaction().is_some() {
             self.notice = Some("Compaction stopped. The conversation is unchanged".into());

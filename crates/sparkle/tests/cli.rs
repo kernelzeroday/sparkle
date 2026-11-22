@@ -710,3 +710,22 @@ fn continuing_a_conversation_preserves_earlier_attachments() {
     assert!(first_content[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
     assert_eq!(messages[2]["content"], "Look closer");
 }
+
+#[test]
+fn piped_input_too_large_for_the_window_is_read_in_parts() {
+    let harness = Harness::new();
+    let input = "a line of a very long log\n".repeat(4_000);
+    let output = harness.run_with_stdin(&["-R", "what went wrong?"], &input);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("will be read in"), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{REPLY}\n"));
+
+    let requests = harness.chat_requests();
+    assert!(requests.len() > 2, "{}", requests.len());
+    let first = requests[0].body["messages"][0]["content"].as_str().unwrap().to_string();
+    assert!(first.contains("part 1 of") && first.contains("what went wrong?"), "{first}");
+    let sent = harness.last_body()["messages"][0]["content"].as_str().unwrap().to_string();
+    assert!(sent.starts_with("[sparkle: the piped input (~"), "{sent}");
+    assert!(!sent.contains("a line of a very long log"));
+    assert!(sent.ends_with("what went wrong?"));
+}

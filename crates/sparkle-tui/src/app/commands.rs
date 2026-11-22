@@ -138,6 +138,7 @@ impl App {
                 }
             }
             "/compact" => self.begin_compaction(argument),
+            "/attach" | "/load" => self.attach_command(argument),
             other => {
                 // Keep what was typed so a mistyped command is not lost.
                 let notice = format!("Unknown command {other}. Try /help");

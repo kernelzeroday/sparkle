@@ -3,6 +3,7 @@
 pub mod compact;
 pub mod config;
 pub mod context;
+pub mod digest;
 pub mod error;
 pub mod extract;
 pub mod journal;

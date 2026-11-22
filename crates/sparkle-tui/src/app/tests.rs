@@ -619,7 +619,7 @@ async fn a_context_size_from_a_previous_model_is_discarded() {
 async fn context_is_estimated_until_the_server_counts_it() {
     let (mut app, mut receiver, _provider) = app_with(reply_events(), None);
     app.system = Some("s".repeat(400));
-    app.fragments = vec!["f".repeat(40)];
+    app.fragments = vec!["f".repeat(40).into()];
     assert_eq!(app.context_used(), (110, true));
 
     type_text(&mut app, "hi");
@@ -1048,7 +1048,7 @@ async fn prefill_and_unsent_files_survive_compaction() {
     app.fragments = vec!["FILE".into()];
     say(&mut app, &mut receiver, "/compact").await;
     assert_eq!(app.prefill.as_deref(), Some("Sure"));
-    assert_eq!(app.fragments, ["FILE"]);
+    assert_eq!(app.fragments, [Fragment::from("FILE")]);
     let requests = provider.requests.lock().unwrap();
     assert!(requests[2].messages.iter().all(|m| m.content != "Sure" && m.content != "FILE"));
 }
@@ -1695,4 +1695,194 @@ async fn a_retry_after_a_prompt_switch_keeps_the_switch() {
     let last = &requests[1].messages.last().unwrap().content;
     assert!(last.starts_with("hi\n\n[sparkle: the system prompt was switched"), "{last}");
     assert!(app.turns.iter().any(Turn::is_prompt_switch));
+}
+
+/// A fresh directory for files a test attaches.
+fn attach_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sparkle-attach-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn notes_reply(note: &str) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::Text(note.into()),
+        StreamEvent::Usage(Usage { input_tokens: 100, output_tokens: 5 }),
+        StreamEvent::Finished("stop".into()),
+    ]
+}
+
+#[tokio::test]
+async fn an_attached_text_file_goes_out_named_with_the_next_message() {
+    let store = Store::in_memory().unwrap();
+    let (mut app, mut receiver, provider) = app_with(reply_events(), Some(store));
+    let file = attach_dir("text").join("notes.md");
+    std::fs::write(&file, "remember the milk\n").unwrap();
+
+    say(&mut app, &mut receiver, &format!("/attach {}", file.display())).await;
+    assert_eq!(app.notice.as_deref(), Some("Attached notes.md, ~5 tok (18 B)"));
+    assert_eq!(app.attached_count(), 1);
+    say(&mut app, &mut receiver, "what should I buy?").await;
+
+    assert_eq!(app.attached_count(), 0);
+    assert_eq!(app.turns[0].attached_files, 1);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(
+        requests[0].messages[0].content,
+        "<file name=\"notes.md\">\nremember the milk\n</file>\nwhat should I buy?"
+    );
+}
+
+#[tokio::test]
+async fn load_is_another_name_for_attach_and_clear_drops_files() {
+    let (mut app, mut receiver, _provider) = app_with(reply_events(), None);
+    let file = attach_dir("load").join("a.txt");
+    std::fs::write(&file, "a").unwrap();
+    say(&mut app, &mut receiver, &format!("/load {}", file.display())).await;
+    say(&mut app, &mut receiver, &format!("/attach {}", file.display())).await;
+    assert_eq!(app.attached_count(), 2);
+    say(&mut app, &mut receiver, "/attach").await;
+    let summary = app.notice.clone().unwrap();
+    assert!(summary.starts_with("Attached: a.txt (~") && summary.contains("), a.txt (~"), "{summary}");
+    say(&mut app, &mut receiver, "/attach clear").await;
+    assert_eq!(app.attached_count(), 0);
+    assert_eq!(app.notice.as_deref(), Some("Dropped 2 attached files"));
+}
+
+#[tokio::test]
+async fn folders_missing_files_and_unknown_binaries_are_refused() {
+    let (mut app, mut receiver, _provider) = app_with(reply_events(), None);
+    let dir = attach_dir("refused");
+    say(&mut app, &mut receiver, &format!("/attach {}", dir.display())).await;
+    assert!(app.notice.as_deref().unwrap().contains("is a folder"));
+    say(&mut app, &mut receiver, &format!("/attach {}/nope.txt", dir.display())).await;
+    assert!(app.notice.as_deref().unwrap().starts_with("Could not attach"));
+    let binary = dir.join("blob.bin");
+    std::fs::write(&binary, [0xff, 0xfe, 0x00, 0x81]).unwrap();
+    say(&mut app, &mut receiver, &format!("/attach {}", binary.display())).await;
+    assert!(app.notice.as_deref().unwrap().contains("cannot be attached"));
+    assert_eq!(app.attached_count(), 0);
+}
+
+#[tokio::test]
+async fn an_attached_image_reaches_the_model_and_history_as_an_attachment() {
+    let store = Store::in_memory().unwrap();
+    let (mut app, mut receiver, provider) = app_with(reply_events(), Some(store));
+    let image = attach_dir("image").join("dot.png");
+    std::fs::write(&image, b"\x89PNG\r\n\x1a\nrest").unwrap();
+    say(&mut app, &mut receiver, &format!("/attach {}", image.display())).await;
+    assert!(app.notice.as_deref().unwrap().starts_with("Attached dot.png (image/png"));
+    say(&mut app, &mut receiver, "what is this?").await;
+
+    let requests = provider.requests.lock().unwrap();
+    let message = &requests[0].messages[0];
+    assert_eq!(message.content, "what is this?");
+    assert!(matches!(&message.attachments[..], [Attachment::Inline { mime, .. }] if mime == "image/png"));
+    let store = app.store.as_ref().unwrap();
+    let history = store.thread(app.conversation_id.as_deref().unwrap()).unwrap();
+    assert_eq!(history[0].attachments.len(), 1);
+}
+
+#[tokio::test]
+async fn tab_completes_the_path_after_attach() {
+    let (mut app, _receiver, _provider) = app_with(Vec::new(), None);
+    let dir = attach_dir("complete");
+    std::fs::write(dir.join("unique-name.txt"), "x").unwrap();
+    type_text(&mut app, &format!("/attach {}/uni", dir.display()));
+    assert_eq!(tab(&mut app), format!("/attach {}/unique-name.txt", dir.display()));
+}
+
+/// A chat with a small window and a file several times its size attached.
+fn oversized(events: Vec<StreamEvent>) -> (App, UnboundedReceiver<StreamMessage>, Arc<FakeProvider>) {
+    let (mut app, receiver, provider) = app_with(events, None);
+    app.context_window = Some(2_000);
+    app.fragments = vec![Fragment { name: "big.log".into(), text: "log line\n".repeat(3_000) }];
+    (app, receiver, provider)
+}
+
+#[tokio::test]
+async fn a_file_too_large_for_the_window_waits_for_agreement_to_read_it_in_parts() {
+    let (mut app, mut receiver, provider) = oversized(reply_events());
+    say(&mut app, &mut receiver, "why did it crash?").await;
+
+    let offer = app.offer.as_ref().expect("the message is held back");
+    assert_eq!(offer.name, "big.log");
+    assert!(offer.parts > 1);
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(app.turns.is_empty());
+
+    // Anything but enter puts the message back to be edited, with the file still attached.
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.offer.is_none());
+    assert_eq!(app.input_text(), "why did it crash?");
+    assert_eq!(app.attached_count(), 1);
+}
+
+#[tokio::test]
+async fn agreeing_reads_the_file_in_parts_and_sends_notes_in_its_place() {
+    let (mut app, mut receiver, provider) = oversized(reply_events());
+    let parts = sparkle_core::digest::part_count(&app.fragments[0].text, 2_000);
+    for index in 0..parts {
+        provider.queue(notes_reply(&format!("note {}", index + 1)));
+    }
+    say(&mut app, &mut receiver, "why did it crash?").await;
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.phase, Phase::Reading);
+    drain(&mut app, &mut receiver).await;
+
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), parts + 1);
+    assert!(requests[0].messages[0].content.contains("part 1 of"));
+    assert!(requests[0].messages[0].content.contains("why did it crash?"));
+    let sent = &requests[parts].messages[0].content;
+    assert!(sent.starts_with("[sparkle: big.log (~"), "{sent}");
+    assert!(sent.contains("note 1") && sent.contains(&format!("note {parts}")));
+    assert!(!sent.contains("log line"));
+    assert!(sent.ends_with("why did it crash?"));
+
+    assert_eq!(app.turns[0].read_in_parts, parts);
+    assert_eq!(app.turns[1].text, "Hello **there**");
+    assert_eq!(app.attached_count(), 0);
+    assert_eq!(app.total_usage.input_tokens, 100 * parts as u64 + 5);
+}
+
+#[tokio::test]
+async fn stopping_a_reading_sends_nothing_and_keeps_the_message() {
+    let (mut app, _receiver, provider) = oversized(reply_events());
+    type_text(&mut app, "why did it crash?");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.phase, Phase::Reading);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    assert_eq!(app.phase, Phase::Idle);
+    assert!(app.turns.is_empty());
+    assert_eq!(app.input_text(), "why did it crash?");
+    assert_eq!(app.attached_count(), 1);
+    assert_eq!(app.notice.as_deref(), Some("Stopped reading big.log. Nothing was sent"));
+    drop(provider);
+}
+
+#[tokio::test]
+async fn a_failed_reading_puts_the_message_back() {
+    let (mut app, mut receiver, provider) = oversized(reply_events());
+    provider.failures.lock().unwrap().push_back(sparkle_core::Error::Config("no".into()));
+    say(&mut app, &mut receiver, "why?").await;
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    drain(&mut app, &mut receiver).await;
+
+    assert!(app.turns.is_empty());
+    assert_eq!(app.input_text(), "why?");
+    assert!(app.notice.as_deref().unwrap().starts_with("Could not read big.log in parts"));
+}
+
+#[tokio::test]
+async fn a_file_that_fits_is_sent_whole() {
+    let (mut app, mut receiver, provider) = app_with(reply_events(), None);
+    app.context_window = Some(2_000);
+    app.fragments = vec!["small".into()];
+    say(&mut app, &mut receiver, "hi").await;
+    assert!(app.offer.is_none());
+    assert_eq!(provider.requests.lock().unwrap()[0].messages[0].content, "small\nhi");
 }

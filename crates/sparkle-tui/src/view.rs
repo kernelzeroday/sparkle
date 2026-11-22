@@ -158,7 +158,11 @@ fn render_turn(
             let bar = Span::styled("▍ ", Style::new().fg(theme.user));
             prefixed(&mut lines, &turn.text, columns, bar.clone(), Style::new().fg(theme.text));
             if turn.attached_files > 0 {
-                let label = attached_label(turn.attached_files);
+                let mut label = attached_label(turn.attached_files);
+                if turn.read_in_parts > 0 {
+                    let parts = turn.read_in_parts;
+                    label.push_str(&format!(", read in {parts} part{}", if parts == 1 { "" } else { "s" }));
+                }
                 prefixed(&mut lines, &label, columns, bar, Style::new().fg(theme.muted));
             }
         }
@@ -213,9 +217,6 @@ fn render_turn(
     lines
 }
 
-fn fragment_bytes(app: &App) -> usize {
-    app.fragments.iter().map(String::len).sum()
-}
 
 /// What this chat will send before the first message, one fact per line.
 fn session_details(app: &App) -> Vec<String> {
@@ -227,9 +228,9 @@ fn session_details(app: &App) -> Vec<String> {
             None => format!("System prompt: {size}"),
         });
     }
-    if !app.fragments.is_empty() {
-        let label = attached_label(app.fragments.len());
-        details.push(format!("{label}: {}", size_label(fragment_bytes(app))));
+    if app.attached_count() > 0 {
+        let label = attached_label(app.attached_count());
+        details.push(format!("{label}: {}", size_label(app.attached_bytes())));
     }
     if let Some(prefill) = &app.prefill {
         details.push(format!("Prefill: {}", size_label(prefill.len())));
@@ -360,6 +361,20 @@ fn draw_transcript(frame: &mut Frame<'_>, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(visible), inner);
 }
 
+/// What the reading of attached files in parts is doing.
+fn reading_label(app: &App, progress: Option<sparkle_core::PromptProgress>) -> String {
+    let Some(reading) = &app.reading else { return "Reading".to_string() };
+    let mut label = match reading.part {
+        Some((index, count, 1)) => format!("Reading {}: part {} of {count}", reading.name, index + 1),
+        Some((index, count, _)) => format!("Rereading the notes: part {} of {count}", index + 1),
+        None => format!("Reading {}", reading.name),
+    };
+    if let Some(progress) = progress {
+        label.push_str(&format!(" · {}", progress.label()));
+    }
+    label
+}
+
 fn activity_line(app: &App) -> Line<'static> {
     let theme = &app.theme;
     let muted = Style::new().fg(theme.muted);
@@ -367,6 +382,18 @@ fn activity_line(app: &App) -> Line<'static> {
         && let Some(notice) = &app.notice
     {
         return Line::from(Span::styled(format!(" {notice}"), Style::new().fg(theme.heading)));
+    }
+    if let Some(offer) = &app.offer {
+        let window = app.context_window.map_or(String::new(), |window| {
+            format!(", more than the {}-token window can take", compact_count(window))
+        });
+        let text = format!(
+            " {} is {}{window}. enter: read it in {} parts and send notes on it · esc: keep editing",
+            offer.name,
+            size_label(offer.bytes),
+            offer.parts,
+        );
+        return Line::from(Span::styled(text, Style::new().fg(theme.heading)));
     }
     if app.busy() {
         let retry = app.retrying.as_ref().map(|retry| {
@@ -377,6 +404,7 @@ fn activity_line(app: &App) -> Line<'static> {
             _ if retry.is_some() => retry.clone().unwrap_or_default(),
             (Phase::Compacting, Some(progress)) => format!("Compacting: {}", progress.label()),
             (Phase::Compacting, None) => "Compacting".to_string(),
+            (Phase::Reading, progress) => reading_label(app, progress),
             (Phase::Waiting, Some(progress)) => progress.label(),
             (Phase::Waiting, None) => "Connecting".to_string(),
             (Phase::Thinking, _) => "Thinking".to_string(),
@@ -488,9 +516,9 @@ fn status_line(app: &App, width: u16) -> Line<'static> {
         let size = format_bytes(prefill.len());
         left.push(Span::styled(format!("   prefill set ({size})"), heading));
     }
-    if !app.fragments.is_empty() {
-        let label = attached_label(app.fragments.len());
-        let size = format_bytes(fragment_bytes(app));
+    if app.attached_count() > 0 {
+        let label = attached_label(app.attached_count());
+        let size = format_bytes(app.attached_bytes());
         left.push(Span::styled(format!("   {label} ({size})"), heading));
     }
     let used: usize = left.iter().map(|span| span.content.width()).sum();
@@ -1067,7 +1095,7 @@ mod tests {
     #[tokio::test]
     async fn status_line_shows_fragment_and_prefill_sizes() {
         let (mut app, _receiver, _provider) = app_with(Vec::new(), None);
-        app.fragments = vec!["a".repeat(1024), "b".repeat(1024)];
+        app.fragments = vec!["a".repeat(1024).into(), "b".repeat(1024).into()];
         app.prefill = Some("Hello".into());
         let line = text(&status_line(&app, 100));
         assert!(line.contains("2 files attached (2 KB)"), "{line}");
@@ -1244,7 +1272,7 @@ mod tests {
         let (mut app, _receiver, _provider) = app_with(Vec::new(), None);
         app.persona = Some("pirate".into());
         app.system = Some("x".repeat(2048));
-        app.fragments = vec!["y".repeat(1024)];
+        app.fragments = vec!["y".repeat(1024).into()];
         app.prefill = Some("Hello".into());
         app.context_window = Some(258_000);
         let screen = screen(&mut app, 100, 24);
