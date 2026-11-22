@@ -760,6 +760,17 @@ fn replies_wrap_at_the_reading_width_in_a_terminal_unless_asked_not_to() {
 }
 
 #[test]
+fn plain_chat_sends_a_message_given_on_the_command_line_first() {
+    let harness = Harness::new();
+    let output = harness.run_with_stdin(&["chat", "--plain", "-R", "opening words"], "next\nquit\n");
+    assert!(output.status.success(), "{}", stderr(&output));
+    let requests = harness.chat_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body["messages"][0]["content"], "opening words");
+    assert_eq!(harness.last_body()["messages"][2]["content"], "next");
+}
+
+#[test]
 fn piped_replies_are_never_wrapped() {
     let harness = Harness::new();
     let output = harness.run(&["-R", "long-reply"]);

@@ -14,6 +14,7 @@ use sparkle_core::{
     Attachment, ChatRequest, Message, Options, Provider, Role, digest, extract, personas, schema,
 };
 use sparkle_store::{NewMessage, Store, StoredMessage};
+use sparkle_tui::app::PIPED_OPENING;
 use sparkle_tui::{ChatSession, Fragment, Icons, ResolvedModel, Theme};
 use serde_json::{Value, json};
 
@@ -512,6 +513,8 @@ async fn run_chat(args: ChatArgs) -> Result<()> {
         return run_plain_chat(context, &args).await;
     }
     let (piped_text, piped_attachment) = read_piped_for_chat()?;
+    let piped = piped_text.is_some() || piped_attachment.is_some();
+    let opening = args.prompt.clone().or_else(|| piped.then(|| PIPED_OPENING.to_string()));
 
     let settings = context.registry.settings.clone();
     let default_prompt_file = Some(context.paths.default_prompt());
@@ -551,6 +554,7 @@ async fn run_chat(args: ChatArgs) -> Result<()> {
             .map(|(text, path)| Fragment { name: path.clone(), text })
             .chain(piped_text)
             .collect(),
+        opening,
         attachments: piped_attachment.into_iter().collect(),
         store: (!args.model.no_log).then_some(context.store),
         conversation_id: context.conversation_id,
@@ -596,15 +600,22 @@ async fn run_plain_chat(mut context: RunContext, args: &ChatArgs) -> Result<()> 
     let stdin = std::io::stdin();
     let mut multi: Option<Vec<String>> = None;
     let mut prefill = args.model.prefill.clone();
+    // A message given on the command line goes first, as if it had been typed.
+    let mut first = args.prompt.clone();
     loop {
-        if multi.is_none() {
-            eprint!("> ");
-        }
-        let mut line = String::new();
-        if stdin.read_line(&mut line)? == 0 {
-            return Ok(());
-        }
-        let line = line.trim_end_matches(['\n', '\r']).to_string();
+        let line = if let Some(first) = first.take() {
+            eprintln!("> {first}");
+            first
+        } else {
+            if multi.is_none() {
+                eprint!("> ");
+            }
+            let mut line = String::new();
+            if stdin.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            line.trim_end_matches(['\n', '\r']).to_string()
+        };
         let prompt = match (&mut multi, line.trim()) {
             (None, "exit" | "quit") => return Ok(()),
             (None, "!multi") => {
@@ -863,6 +874,7 @@ async fn main() -> Result<()> {
             if bare && std::io::stdout().is_terminal() {
                 let hide_reasoning = cli.prompt.hide_reasoning;
                 let args = ChatArgs {
+                    prompt: None,
                     model: cli.prompt.model,
                     plain: false,
                     hide_reasoning,

@@ -1033,16 +1033,15 @@ fn piping_into_chat_opens_the_full_screen_chat_with_the_input_attached() {
     no_smart_titles(&harness);
     let article = "PIPED ARTICLE\nline two of the article\nline three\n";
     let mut tui = Tui::spawn_piped(&harness, article, &["chat"]);
-    tui.wait_for("Chatting with mock");
+    // With no message of its own, the chat asks about the input straight away, in one message:
+    // the piped lines are not messages.
+    tui.wait_for("Here is the piped input");
     tui.wait_for("1 file attached");
-    // Nothing is sent until a message is typed: the piped lines are not messages.
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(harness.chat_requests().is_empty(), "{:?}", harness.chat_requests().len());
-
-    tui.ask(&harness, "summarize it");
     tui.wait_for("Hello world");
+    tui.wait_gone("esc to stop");
     let sent = contents(&harness.last_body());
-    assert_eq!(sent.last().unwrap(), &format!("{article}\nsummarize it"));
+    let opening = "Here is the piped input. Read it and tell me what it is and what matters most in it.";
+    assert_eq!(sent.last().unwrap(), &format!("{article}\n{opening}"));
     assert_eq!(harness.chat_requests().len(), 1);
 
     // The keyboard still works for a second message, which goes without the article.
@@ -1057,9 +1056,8 @@ fn a_piped_input_too_large_for_the_window_is_offered_for_reading_in_parts() {
     let harness = Harness::new();
     no_smart_titles(&harness);
     let log = "a line of a very long log\n".repeat(4_000);
-    let mut tui = Tui::spawn_piped(&harness, &log, &["chat"]);
-    tui.wait_for("Context window: 8k tokens");
-    tui.send("what went wrong?\r");
+    let mut tui = Tui::spawn_piped(&harness, &log, &["chat", "what went wrong?"]);
+    // The question waits for the window size, so it is asked about rather than sent too large.
     tui.wait_for("the piped input is");
     tui.wait_for("enter: read it in");
     tui.send("\r");
@@ -1074,9 +1072,10 @@ fn a_piped_input_too_large_for_the_window_is_offered_for_reading_in_parts() {
 fn a_piped_image_goes_to_the_chat_as_an_attachment() {
     let harness = Harness::new();
     no_smart_titles(&harness);
-    let mut tui = Tui::spawn_piped(&harness, b"\x89PNG\r\n\x1a\nnot really", &["chat"]);
+    let mut tui = Tui::spawn_piped(&harness, b"\x89PNG\r\n\x1a\nnot really", &["chat", "what is it?"]);
     tui.wait_for("1 file attached");
-    tui.ask(&harness, "what is it?");
+    tui.wait_for("Hello world");
+    tui.wait_gone("esc to stop");
     let body = harness.last_body();
     let content = &body["messages"].as_array().unwrap().last().unwrap()["content"];
     assert_eq!(content[1]["type"], "image_url", "{content}");
@@ -1102,12 +1101,41 @@ fn the_editor_gets_the_keyboard_when_input_was_piped() {
     std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut tui = Tui::spawn_piped_with(&harness, "context\n", &["chat"], &[("EDITOR", &editor)]);
     tui.wait_for("1 file attached");
-    tui.ask(&harness, "hello");
     tui.wait_for("Hello world");
+    tui.wait_gone("esc to stop");
     tui.send("/edit\r");
     std::thread::sleep(Duration::from_millis(500));
     tui.send("TYPED IN THE EDITOR\r");
     tui.wait_for("Reply updated");
     tui.wait_for("TYPED IN THE EDITOR");
+    tui.quit();
+}
+
+#[test]
+fn a_message_given_to_chat_is_sent_as_it_opens() {
+    let harness = Harness::new();
+    no_smart_titles(&harness);
+    let mut tui = Tui::open(&harness, &["chat", "first words"]);
+    tui.wait_for("Hello world");
+    tui.wait_gone("esc to stop");
+    assert_eq!(contents(&harness.last_body()).last().unwrap(), "first words");
+    assert_eq!(harness.chat_requests().len(), 1);
+    // It is in the history, so up recalls it to send again.
+    tui.send("\x1b[A");
+    tui.send("\r");
+    harness.wait_for_requests(2);
+    assert_eq!(contents(&harness.last_body()).last().unwrap(), "first words");
+    tui.wait_gone("esc to stop");
+    tui.quit();
+}
+
+#[test]
+fn piped_input_with_a_question_sends_the_question_not_the_default() {
+    let harness = Harness::new();
+    no_smart_titles(&harness);
+    let mut tui = Tui::spawn_piped(&harness, "ARTICLE\n", &["chat", "what is the exploit?"]);
+    tui.wait_for("Hello world");
+    tui.wait_gone("esc to stop");
+    assert_eq!(contents(&harness.last_body()).last().unwrap(), "ARTICLE\n\nwhat is the exploit?");
     tui.quit();
 }

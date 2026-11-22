@@ -67,6 +67,13 @@ const MULTI_CLICK: Duration = Duration::from_millis(400);
 /// How long the second ctrl+c or ctrl+d has to arrive.
 const EXIT_WINDOW: Duration = Duration::from_secs(2);
 
+/// How long the first message waits to learn the context window before going without it.
+const OPENING_WAIT: Duration = Duration::from_secs(10);
+
+/// What a chat opened with piped input and no message of its own asks first.
+pub const PIPED_OPENING: &str =
+    "Here is the piped input. Read it and tell me what it is and what matters most in it.";
+
 /// How long a local model may take to name a conversation.
 const TITLE_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -93,6 +100,8 @@ pub struct ChatSession {
     pub fragments: Vec<Fragment>,
     /// Images, PDFs and audio sent with the first message.
     pub attachments: Vec<Attachment>,
+    /// A first message sent as soon as the chat opens.
+    pub opening: Option<String>,
     pub store: Option<Store>,
     pub conversation_id: Option<String>,
     pub history: Vec<StoredMessage>,
@@ -348,7 +357,8 @@ pub enum Payload {
     Failed(String),
     Ended,
     Title(String),
-    ContextWindow(u64),
+    /// The model's context size, or `None` when it is not known in time or at all.
+    ContextWindow(Option<u64>),
     /// How far the reading of attached files in parts has got.
     ReadingProgress(digest::Progress),
     /// The notes that stand in for files read in parts, or why they could not be made.
@@ -434,6 +444,9 @@ pub struct App {
     pub prompt_progress: Option<PromptProgress>,
     /// The model's context size in tokens, when the server reports one.
     pub context_window: Option<u64>,
+    /// A message to send as soon as the context window is known, so that the chat starts on its
+    /// own.
+    pub opening: Option<String>,
     context_epoch: u64,
     context_task: Option<JoinHandle<()>>,
     /// Tokens the server last counted, and how many turns that count covers.
@@ -582,6 +595,7 @@ impl App {
             total_usage: Usage::default(),
             prompt_progress: None,
             context_window: None,
+            opening: session.opening,
             context_epoch: 0,
             context_task: None,
             measured_context: None,
@@ -652,11 +666,33 @@ impl App {
         let provider = Arc::clone(&self.provider);
         let sender = self.sender.clone();
         self.context_task = Some(tokio::spawn(async move {
-            if let Some(size) = provider.context_window().await {
-                let payload = Payload::ContextWindow(size);
-                let _ = sender.send(StreamMessage { generation, payload });
+            let send = |size| {
+                let _ = sender.send(StreamMessage { generation, payload: Payload::ContextWindow(size) });
+            };
+            let lookup = provider.context_window();
+            tokio::pin!(lookup);
+            match tokio::time::timeout(OPENING_WAIT, &mut lookup).await {
+                Ok(size) => send(size),
+                // A slow server should not hold up the first message; its size still counts later.
+                Err(_) => {
+                    send(None);
+                    if let Some(size) = lookup.await {
+                        send(Some(size));
+                    }
+                }
             }
         }));
+    }
+
+    /// Sends the message the chat opened with, once.
+    pub(super) fn send_opening(&mut self) {
+        let Some(text) = self.opening.take() else { return };
+        if self.busy() {
+            self.queued.push(text);
+        } else {
+            self.remember_input(&text);
+            self.dispatch(text);
+        }
     }
 
     /// Bytes of text attached for the next message.

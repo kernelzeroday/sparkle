@@ -12,6 +12,8 @@ pub(crate) struct FakeProvider {
     pub requests: Mutex<Vec<ChatRequest>>,
     /// Errors returned instead of a stream, one per request, before any reply is used.
     pub failures: Mutex<VecDeque<sparkle_core::Error>>,
+    /// The context window the provider reports.
+    pub window: Option<u64>,
 }
 
 impl FakeProvider {
@@ -31,6 +33,11 @@ impl Provider for FakeProvider {
         Box::pin(async move {
             Ok(Box::pin(stream::iter(events.into_iter().map(Ok))) as EventStream)
         })
+    }
+
+    fn context_window(&self) -> BoxFuture<'_, Option<u64>> {
+        let window = self.window;
+        Box::pin(async move { window })
     }
 }
 
@@ -52,6 +59,7 @@ pub(crate) fn app_with(
         queued: Mutex::new(VecDeque::new()),
         requests: Mutex::new(Vec::new()),
         failures: Mutex::new(VecDeque::new()),
+        window: None,
     });
     let (mut app, receiver) = App::new(session_with(provider.clone(), store, None, Vec::new()));
     app.retry_base = Duration::ZERO;
@@ -78,6 +86,7 @@ fn session_with(
         prefill: None,
         fragments: Vec::new(),
         attachments: Vec::new(),
+        opening: None,
         store,
         conversation_id,
         history,
@@ -610,9 +619,9 @@ async fn a_context_size_from_a_previous_model_is_discarded() {
     let stale = app.context_epoch;
     app.request_context_window();
     let current = app.context_epoch;
-    app.on_stream(StreamMessage { generation: stale, payload: Payload::ContextWindow(1) });
+    app.on_stream(StreamMessage { generation: stale, payload: Payload::ContextWindow(Some(1)) });
     assert_eq!(app.context_window, None);
-    app.on_stream(StreamMessage { generation: current, payload: Payload::ContextWindow(2) });
+    app.on_stream(StreamMessage { generation: current, payload: Payload::ContextWindow(Some(2)) });
     assert_eq!(app.context_window, Some(2));
 }
 
@@ -1935,4 +1944,50 @@ async fn reading_progress_is_tracked_part_by_part() {
     assert!(seen_thinking);
     drain(&mut app, &mut receiver).await;
     assert_eq!(app.turns[0].read_in_parts, parts);
+}
+
+/// Starts the chat the way the terminal loop does, and handles the context window lookup.
+async fn open(app: &mut App, receiver: &mut UnboundedReceiver<StreamMessage>) {
+    app.request_context_window();
+    let message = receiver.recv().await.unwrap();
+    assert!(matches!(message.payload, Payload::ContextWindow(_)));
+    app.on_stream(message);
+}
+
+#[tokio::test]
+async fn the_opening_message_goes_once_the_window_is_known_and_only_once() {
+    let (mut app, mut receiver, provider) = app_with(reply_events(), None);
+    app.opening = Some("look at this".into());
+    app.fragments = vec!["FILE".into()];
+    assert!(provider.requests.lock().unwrap().is_empty());
+    open(&mut app, &mut receiver).await;
+    drain(&mut app, &mut receiver).await;
+
+    assert_eq!(provider.requests.lock().unwrap()[0].messages[0].content, "FILE\nlook at this");
+    assert_eq!(app.turns[0].text, "look at this");
+    assert!(app.opening.is_none());
+    // A later lookup, as after /model, sends nothing more.
+    open(&mut app, &mut receiver).await;
+    assert!(!app.busy());
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_opening_too_large_for_the_window_asks_first() {
+    let provider = Arc::new(FakeProvider {
+        events: reply_events(),
+        queued: Mutex::new(VecDeque::new()),
+        requests: Mutex::new(Vec::new()),
+        failures: Mutex::new(VecDeque::new()),
+        window: Some(2_000),
+    });
+    let mut session = session_with(provider.clone(), None, None, Vec::new());
+    session.opening = Some("why?".into());
+    session.fragments = vec![Fragment { name: "big.log".into(), text: "log line\n".repeat(3_000) }];
+    let (mut app, mut receiver) = App::new(session);
+    open(&mut app, &mut receiver).await;
+
+    assert_eq!(app.context_window, Some(2_000));
+    assert_eq!(app.offer.as_ref().unwrap().name, "big.log");
+    assert!(provider.requests.lock().unwrap().is_empty());
 }

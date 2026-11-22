@@ -222,6 +222,10 @@ pub struct PromptArgs {
 
 #[derive(Debug, Args)]
 pub struct ChatArgs {
+    /// A first message to send as soon as the chat opens. With input piped in and no message,
+    /// the chat asks about the input on its own
+    pub prompt: Option<String>,
+
     #[command(flatten)]
     pub model: ModelArgs,
 

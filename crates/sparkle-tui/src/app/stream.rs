@@ -106,8 +106,12 @@ impl App {
         }
         if let Payload::ContextWindow(size) = message.payload {
             if message.generation == self.context_epoch {
-                self.context_window = Some(size);
+                if size.is_some() {
+                    self.context_window = size;
+                }
                 self.dirty = true;
+                // The first message waited to learn whether its files fit; now it can go.
+                self.send_opening();
             }
             return;
         }
