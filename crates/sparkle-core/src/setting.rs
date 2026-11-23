@@ -7,8 +7,9 @@
 /// note never mentions memory the conversation does not have.
 pub fn note(today: &str, journal: bool) -> String {
     let memory = if journal {
-        "The only thing that carries from one conversation to the next is your journal, described \
-         in this prompt."
+        "The only things that carry from one conversation to the next are your journals, \
+         described in this prompt. A journal you open mid-conversation arrives in a [sparkle: …] \
+         note on the person's next message."
     } else {
         "Nothing carries over from one conversation to the next."
     };

@@ -187,7 +187,7 @@ fn the_chat_gives_the_model_a_journal_but_one_shot_prompts_do_not() {
     let harness = Harness::new();
     harness.write_file("config.toml", "journal = true\n");
     let mut tui = Tui::open(&harness, &["--system", "Be brief"]);
-    tui.wait_for("Journal: on");
+    tui.wait_for("Journal: journal");
     tui.ask(&harness, "hello");
     tui.wait_for("Hello world");
     let system = harness.last_body()["messages"][0]["content"].as_str().unwrap().to_string();

@@ -21,7 +21,7 @@ use futures_util::StreamExt;
 use sparkle_core::compact;
 use sparkle_core::context::{self, Fit, estimate_tokens};
 use sparkle_core::digest;
-use sparkle_core::journal::{self, Journal, Opening};
+use sparkle_core::journal::{self, Opening, Shelf};
 use sparkle_core::setting;
 use sparkle_core::library;
 use sparkle_core::prefill::PrefillFilter;
@@ -52,7 +52,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/retry", "Regenerate the last reply"),
     ("/edit", "Edit the last reply in $EDITOR"),
     ("/compact", "Compact earlier messages: /compact [summary|handoff|shake|trim] [FOCUS]"),
-    ("/journal", "Read the model's journal: /journal [on|off|clear|path]"),
+    ("/journal", "Read the model's journals: /journal [name|on|off|clear [name]|path]"),
     ("/quit", "Leave the chat"),
 ];
 
@@ -159,8 +159,8 @@ pub struct ChatSession {
     pub retries: u32,
     /// Where ctrl+t saves whether thinking is shown, for the next run.
     pub show_thinking_file: Option<PathBuf>,
-    /// The model's journal, when there is one to use.
-    pub journal: Option<Journal>,
+    /// The model's shelf of journals, when there is one to use.
+    pub journal: Option<Shelf>,
     /// Whether the journal starts on; `/journal on` and `/journal off` switch it in the chat.
     pub journal_on: bool,
     /// Tell the model she is in sparkle, ahead of any chosen system prompt.
@@ -277,6 +277,10 @@ pub struct Turn {
     /// How full the context window was when this message was sent, for the model. Fixed then,
     /// so that the start of every later request stays the same and prompt caches stay valid.
     pub meter: Option<String>,
+    /// What changed on her journal desk in the reply before, such as the pages of a journal she
+    /// opened, told with this message for the same reason the meter is. Not kept in history:
+    /// a resumed chat opens with the desk as it is.
+    pub desk: Option<String>,
     pub cache: Option<(u16, bool, Vec<Line<'static>>)>,
 }
 
@@ -354,10 +358,12 @@ impl Turn {
     /// The full message content the model receives: the stored text, then the context reading
     /// taken when it was sent. The reading is not kept in history or shown in the transcript.
     fn wire_text(&self) -> String {
-        match &self.meter {
-            Some(meter) => format!("{}\n\n{meter}", self.stored_text()),
-            None => self.stored_text(),
+        let mut text = self.stored_text();
+        for note in [&self.desk, &self.meter].into_iter().flatten() {
+            text.push_str("\n\n");
+            text.push_str(note);
         }
+        text
     }
 
     /// The size of `wire_text` in bytes.
@@ -367,7 +373,8 @@ impl Turn {
             0 => body,
             context => context + 1 + body,
         };
-        stored + self.meter.as_ref().map_or(0, |meter| meter.len() + 2)
+        let notes = [&self.desk, &self.meter].into_iter().flatten();
+        stored + notes.map(|note| note.len() + 2).sum::<usize>()
     }
 }
 
@@ -547,9 +554,11 @@ pub struct App {
     history_index: Option<usize>,
     /// What was typed before moving through the history.
     history_draft: String,
-    pub journal: Option<Journal>,
-    /// The journal while it is switched off, kept so `/journal on` can bring it back.
-    pub(super) shelved_journal: Option<Journal>,
+    pub journal: Option<Shelf>,
+    /// The journals while they are switched off, kept so `/journal on` can bring them back.
+    pub(super) journal_off: Option<Shelf>,
+    /// What changed on her desk in the last reply, to tell her with the next message.
+    pub(super) desk_report: Option<String>,
     /// The journal as this conversation opened with it. It is not refreshed mid-conversation,
     /// so the start of every request stays the same and server prompt caches stay valid.
     pub journal_opening: Option<Opening>,
@@ -619,7 +628,7 @@ impl App {
             .collect();
         let default_prompt =
             session.default_prompt_file.as_deref().and_then(library::saved_default);
-        let (journal, shelved_journal) = if session.journal_on {
+        let (journal, journal_off) = if session.journal_on {
             (session.journal, None)
         } else {
             (None, session.journal)
@@ -688,7 +697,7 @@ impl App {
             input_history,
             history_index: None,
             history_draft: String::new(),
-            journal_opening: journal.as_ref().map(Journal::opening),
+            journal_opening: journal.as_ref().map(Shelf::opening),
             setting_note: session
                 .sparkle_context
                 .then(|| setting::note(&library::today(), journal.is_some())),
@@ -698,7 +707,8 @@ impl App {
             copied: None,
             last_click: None,
             journal,
-            shelved_journal,
+            journal_off,
+            desk_report: None,
             generation: 0,
             task: None,
             sender,
@@ -1215,6 +1225,9 @@ impl App {
         };
         turn.attachments = std::mem::take(&mut self.attachments);
         turn.parent_id = self.tip_id();
+        if self.journal.is_some() {
+            turn.desk = self.desk_report.take();
+        }
         self.persist_user(&mut turn);
         self.turns.push(turn);
         self.read_meter();
@@ -1365,23 +1378,32 @@ impl App {
 
     /// Opens the journal and the note about sparkle afresh for a new conversation.
     pub(super) fn reopen_journal(&mut self) {
-        self.journal_opening = self.journal.as_ref().map(Journal::opening);
+        self.journal_opening = self.journal.as_ref().map(Shelf::opening);
+        // The opening shows the desk as it is now, so there is nothing left to tell.
+        self.desk_report = None;
         self.setting_note = self
             .sparkle_context
             .then(|| setting::note(&library::today(), self.journal.is_some()));
     }
 
-    /// Keeps the notes the model wrote in a finished reply, and counts them on the reply.
+    /// Keeps the notes the model wrote in a finished reply and carries out what she did at her
+    /// desk, counts them on the reply, and holds what she should hear of it for the next message.
     pub(super) fn keep_journal_notes(&mut self) {
-        let (Some(journal), Some(turn)) = (&self.journal, self.turns.last_mut()) else { return };
+        let (Some(shelf), Some(turn)) = (&self.journal, self.turns.last_mut()) else { return };
         let actions = journal::actions(&turn.text);
         if actions.is_empty() {
             return;
         }
-        match journal.apply(&actions, Some(&turn.model)) {
-            Ok(applied) => {
-                turn.journaled = applied;
+        match shelf.apply(&actions, Some(&turn.model)) {
+            Ok(outcome) => {
+                turn.journaled = outcome.applied;
                 turn.cache = None;
+                if let Some(report) = outcome.report {
+                    self.desk_report = Some(match self.desk_report.take() {
+                        Some(earlier) => format!("{earlier}\n{report}"),
+                        None => report,
+                    });
+                }
             }
             Err(error) => self.notice = Some(format!("Could not save to the journal: {error}")),
         }

@@ -56,9 +56,15 @@ impl Paths {
         self.config_dir.join("default_prompt.txt")
     }
 
-    /// The chat model's journal, one note per line.
+    /// Where the chat model's one journal was kept before she had a shelf of them. It is moved
+    /// onto the shelf the next time a chat starts.
     pub fn journal(&self) -> PathBuf {
         self.data_dir.join("journal.jsonl")
+    }
+
+    /// The chat model's shelf of journals, one note per line in each, and her desk.
+    pub fn journals(&self) -> PathBuf {
+        self.data_dir.join("journals")
     }
 
     /// Remembers whether thinking was last shown or hidden with ctrl+t in the chat.

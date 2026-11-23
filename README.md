@@ -83,18 +83,33 @@ In the chat, the model keeps a journal: short notes about you that she chooses t
 conversation to the next. Writing is up to her and costs nothing extra. She writes a tag anywhere
 in a reply, `<journal keep="3w">…</journal>`, which is saved and hidden from the transcript; a
 faint `✎ noted` marks the reply. A note can be a line or a few sentences, and an optional
-`about="topic"` files related notes under a heading, so a project's decisions stay together. She decides how long each note lasts (`5d`, `3w`, `6m`, `1y` or
-`always`, 30 days by default), notes fade when their time is up, and she lets one go early by
-quoting a few of its words, `<journal forget="back soon"/>`. A quote removes a note only when it
-matches exactly one, and the reply is marked `✎ let go`.
+`about="topic"` files related notes under a heading, so a project's decisions stay together. She
+decides how long each note stays on the current pages (`5d`, `3w`, `6m`, `1y` or `always`, 30 days
+by default), and she takes one off early by quoting a few of its words,
+`<journal forget="back soon"/>`. A quote acts only when it matches exactly one note, and the reply
+is marked `✎ let go`. Nothing she writes is deleted: a note whose time is up, or that she lets go,
+leaves the current pages but stays in the book, and writing it again brings it back.
 
-The notes still in force reach her once, with the system prompt, when a conversation opens, framed
-as background she need not mention or tend to. They are not refreshed mid-conversation, which keeps
-server prompt caches valid, and they are capped at about 2,000 tokens, newest first. `/journal` shows the notes,
-`/journal clear` empties it, and `/journal off` and `/journal on` switch it for the chat you are
-in (her notes leave or rejoin the system prompt on the next message). `journal = false` in the
-config turns it off for good, and `sparkle chat --no-journal` starts one chat without it. One-shot prompts and
-`--plain` chats never see it.
+She can keep more than one journal. They stand on a shelf, and up to two lie open on her desk, so
+she can keep, say, work and personal apart; the guide suggests one is usually enough.
+`<journal open="work"/>` takes a journal from the shelf (or starts a new one),
+`<journal shelve="work"/>` puts it back, and `in="work"` on a note picks the journal when two are
+open; otherwise notes go in the one opened first. The desk is shared by every chat and stays as she
+leaves it. A third journal does not fit, and she is told so.
+
+The current pages of the open journals reach her once, with the system prompt, when a conversation
+opens, framed as background she need not mention or tend to; the shelf is listed by name only.
+They are not refreshed mid-conversation, which keeps server prompt caches valid, and they are capped
+at about 2,000 tokens for one open journal (about 1,500 each for two), newest first. A journal she
+opens mid-conversation reaches her with your next message, as a `[sparkle: …]` note.
+
+`/journal` shows the desk and shelf, `/journal <name>` reads one journal, `/journal clear [name]`
+takes a journal's notes off the current pages (they stay in the book), and `/journal off` and
+`/journal on` switch journals for the chat you are in (her notes leave or rejoin the system prompt
+on the next message). They live in `journals/` in sparkle's data folder (`/journal path`), one
+file per journal plus `desk.json`; a single `journal.jsonl` from before is moved there as
+`journal`. `journal = false` in the config turns it off for good, and `sparkle chat --no-journal`
+starts one chat without it. One-shot prompts and `--plain` chats never see it.
 
 ## System prompts
 

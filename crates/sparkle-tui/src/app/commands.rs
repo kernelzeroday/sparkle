@@ -300,36 +300,65 @@ impl App {
     }
 
 
-    /// Lets the person read or clear the model's journal. Reading it is their choice; nothing
-    /// here is shown in the conversation unless they ask.
+    /// Lets the person read the model's journals or give one a fresh page. Reading them is their
+    /// choice; nothing here is shown in the conversation unless they ask.
     fn show_journal(&mut self, argument: &str) {
         match argument {
             "on" => return self.switch_journal(true),
             "off" => return self.switch_journal(false),
             _ => {}
         }
-        let Some(journal) = self.journal.as_ref().or(self.shelved_journal.as_ref()) else {
+        let Some(shelf) = self.journal.as_ref().or(self.journal_off.as_ref()) else {
             self.notice = Some("The journal is off in this chat".into());
             return;
         };
-        match argument {
+        let (command, name) = argument.split_once(' ').unwrap_or((argument, ""));
+        match command {
             "" => {
-                let entries = journal.entries();
-                let text = if entries.is_empty() {
-                    "The journal is empty".to_string()
-                } else {
-                    let mut lines = vec![format!("Journal, {} notes:", entries.len())];
-                    lines.extend(entries.iter().map(|entry| format!("  {}", journal::describe(entry))));
-                    lines.join("\n")
-                };
-                self.turns.push(Turn::notice(text));
+                let desk = shelf.desk();
+                let mut lines = Vec::new();
+                for name in &desk {
+                    lines.extend(journal_listing(shelf, name, true));
+                }
+                let shelved = shelf.shelved();
+                if !shelved.is_empty() {
+                    lines.push(format!("On the shelf: {}", shelved.join(", ")));
+                }
+                if lines.is_empty() {
+                    lines.push("Her desk and shelf are empty".into());
+                }
+                self.turns.push(Turn::notice(lines.join("\n")));
             }
-            "clear" => match journal.clear() {
-                Ok(()) => self.notice = Some("Journal cleared. Open chats keep what they started with".into()),
-                Err(error) => self.notice = Some(format!("Could not clear the journal: {error}")),
+            "clear" => {
+                let books = shelf.books();
+                let name = match (journal::book_name(name), books.as_slice()) {
+                    (Some(name), _) => name,
+                    (None, [only]) => only.clone(),
+                    (None, _) => {
+                        self.notice = Some(format!("Say which to clear: /journal clear <{}>", books.join("|")));
+                        return;
+                    }
+                };
+                if !books.contains(&name) {
+                    self.notice = Some(format!("There is no journal called \"{name}\""));
+                    return;
+                }
+                self.notice = Some(match shelf.book(&name).clear_pages() {
+                    Ok(count) => format!(
+                        "Took {count} notes off the current pages of \"{name}\"; they stay in the book. \
+                         Open chats keep what they started with"
+                    ),
+                    Err(error) => format!("Could not clear \"{name}\": {error}"),
+                });
+            }
+            "path" => self.notice = Some(shelf.dir().display().to_string()),
+            _ => match journal::book_name(argument).filter(|name| shelf.books().contains(name)) {
+                Some(name) => {
+                    let open = shelf.desk().contains(&name);
+                    self.turns.push(Turn::notice(journal_listing(shelf, &name, open).join("\n")));
+                }
+                None => self.notice = Some("Usage: /journal [name|on|off|clear [name]|path]".into()),
             },
-            "path" => self.notice = Some(journal.path().display().to_string()),
-            _ => self.notice = Some("Usage: /journal [on|off|clear|path]".into()),
         }
     }
 
@@ -341,9 +370,9 @@ impl App {
             return;
         }
         let (from, to) = if on {
-            (&mut self.shelved_journal, &mut self.journal)
+            (&mut self.journal_off, &mut self.journal)
         } else {
-            (&mut self.journal, &mut self.shelved_journal)
+            (&mut self.journal, &mut self.journal_off)
         };
         let Some(journal) = from.take() else {
             self.notice = Some("There is no journal in this chat".into());
@@ -354,4 +383,24 @@ impl App {
         self.measured_context = None;
         self.notice = Some(if on { "Journal on" } else { "Journal off" }.into());
     }
+}
+
+/// A journal's current pages as the person reads them, headed by its name and whether it lies
+/// open, with a count of the notes resting off the current pages.
+fn journal_listing(shelf: &journal::Shelf, name: &str, open: bool) -> Vec<String> {
+    let book = shelf.book(name);
+    let entries = book.entries();
+    let place = if open { "open" } else { "on the shelf" };
+    let count = match entries.len() {
+        0 => "no current notes".to_string(),
+        1 => "1 note".to_string(),
+        count => format!("{count} notes"),
+    };
+    let mut lines = vec![format!("Journal \"{name}\", {place}, {count}:")];
+    lines.extend(entries.iter().map(|entry| format!("  {}", journal::describe(entry))));
+    let resting = book.resting();
+    if resting > 0 {
+        lines.push(format!("  ({resting} more off the current pages, still in the book)"));
+    }
+    lines
 }

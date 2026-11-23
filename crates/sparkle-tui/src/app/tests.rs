@@ -1,6 +1,7 @@
 use super::*;
 use futures_util::future::BoxFuture;
 use futures_util::stream;
+use sparkle_core::journal::Journal;
 use sparkle_core::{ChatRequest, EventStream, Result};
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -1362,15 +1363,14 @@ async fn ctrl_c_during_a_reply_stops_it_without_exiting() {
     assert!(!app.exit_pending());
 }
 
+/// Gives the app a fresh shelf, and returns the journal open on it.
 fn with_journal(app: &mut App, name: &str) -> Journal {
-    let path = std::env::temp_dir()
-        .join(format!("sparkle-app-journal-{}-{name}", std::process::id()))
-        .join("journal.jsonl");
-    let journal = Journal::new(path);
-    journal.clear().unwrap();
-    app.journal = Some(journal.clone());
+    let dir = std::env::temp_dir().join(format!("sparkle-app-journal-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let shelf = Shelf::new(dir);
+    app.journal = Some(shelf.clone());
     app.reopen_journal();
-    journal
+    shelf.book(journal::DEFAULT_BOOK)
 }
 
 fn noting(text: &str) -> Vec<StreamEvent> {
@@ -1391,10 +1391,9 @@ async fn the_model_keeps_notes_without_them_showing_in_the_chat() {
     assert_eq!(entries.len(), 1);
     assert_eq!((entries[0].text.as_str(), entries[0].until), ("Their name is Sam", None));
     assert_eq!(entries[0].model.as_deref(), Some("mock"));
-    assert_eq!(app.turns.last().unwrap().journaled, journal::Applied { kept: 1, let_go: 0 });
+    assert_eq!(app.turns.last().unwrap().journaled, journal::Applied { kept: 1, ..journal::Applied::default() });
     // The model still sees what she wrote, so she knows the note is kept.
     assert!(app.turns.last().unwrap().text.contains("<journal"));
-    journal.clear().unwrap();
 }
 
 #[tokio::test]
@@ -1415,14 +1414,13 @@ async fn the_journal_stays_put_during_a_conversation_and_refreshes_on_new() {
     let opening = &requests[2].messages[0].content;
     assert!(opening.contains("\n- [") && opening.contains("2w left] Likes tea"), "{opening}");
     assert_eq!(journal.entries().len(), 1, "writing the same note again renews it");
-    journal.clear().unwrap();
 }
 
 #[tokio::test]
 async fn the_model_can_let_a_note_go_by_quoting_it() {
     let (mut app, mut receiver, provider) = app_with(Vec::new(), None);
     let journal = with_journal(&mut app, "forget");
-    let keep = |text: &str| journal::Action::Keep { text: text.into(), keep: None, about: None };
+    let keep = |text: &str| journal::Action::Keep { text: text.into(), keep: None, about: None, book: None };
     journal.apply(&[keep("Their name is Kelsey"), keep("Back soon to test the journal")], None).unwrap();
     app.reopen_journal();
     // A guessed number does nothing; quoting the note lets it go and marks the reply.
@@ -1434,7 +1432,7 @@ async fn the_model_can_let_a_note_go_by_quoting_it() {
     say(&mut app, &mut receiver, "remove the test note").await;
     let texts: Vec<String> = journal.entries().into_iter().map(|entry| entry.text).collect();
     assert_eq!(texts, ["Their name is Kelsey"]);
-    assert_eq!(app.turns.last().unwrap().journaled, journal::Applied { kept: 0, let_go: 1 });
+    assert_eq!(app.turns.last().unwrap().journaled, journal::Applied { let_go: 1, ..journal::Applied::default() });
 
     // A note written earlier in the same conversation can be let go the same way.
     provider.queue(noting("Okay. <journal keep=\"1w\">Kelsey is at a café</journal>"));
@@ -1442,7 +1440,40 @@ async fn the_model_can_let_a_note_go_by_quoting_it() {
     provider.queue(noting("Removed. <journal forget=\"at a café\"/>"));
     say(&mut app, &mut receiver, "never mind, remove that").await;
     assert_eq!(journal.entries().len(), 1);
-    journal.clear().unwrap();
+}
+
+#[tokio::test]
+async fn a_journal_opened_mid_chat_reaches_her_with_the_next_message() {
+    let (mut app, mut receiver, provider) = app_with(Vec::new(), None);
+    let journal = with_journal(&mut app, "desk");
+    let shelf = app.journal.clone().unwrap();
+    let work = shelf.book("work");
+    let keep = journal::Action::Keep { text: "Ships on Fridays".into(), keep: None, about: None, book: None };
+    work.apply(&[keep], None).unwrap();
+
+    provider.queue(noting("Let me get that. <journal open=\"work\"/>"));
+    say(&mut app, &mut receiver, "how's the work project?").await;
+    assert_eq!(app.turns.last().unwrap().journaled.opened, 1);
+    provider.queue(noting("Noted. <journal in=\"work\">Deadline moved to May</journal>"));
+    say(&mut app, &mut receiver, "the deadline moved to May").await;
+    provider.queue(noting("Okay."));
+    say(&mut app, &mut receiver, "thanks").await;
+    {
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests[0].messages[0], requests[1].messages[0], "the opening never changes");
+        let told = &requests[1].messages.last().unwrap().content;
+        assert!(told.starts_with("the deadline moved to May\n\n[sparkle: You took \"work\" from the shelf."), "{told}");
+        assert!(told.contains("] Ships on Fridays"), "{told}");
+        // Told once: the message after carries nothing more, and earlier ones stay as they were.
+        assert_eq!(requests[2].messages.last().unwrap().content, "thanks");
+        assert_eq!(requests[2].messages[3].content, *told);
+    }
+    assert_eq!(work.entries().len(), 2);
+    assert!(journal.entries().is_empty());
+
+    // A new conversation opens with both on the desk.
+    say(&mut app, &mut receiver, "/new").await;
+    assert_eq!(app.journal_opening.as_ref().unwrap().books, ["journal", "work"]);
 }
 
 #[tokio::test]
@@ -1453,15 +1484,19 @@ async fn the_person_can_read_and_clear_the_journal() {
 
     let journal = with_journal(&mut app, "read");
     say(&mut app, &mut receiver, "/journal").await;
-    assert_eq!(app.turns.last().unwrap().text, "The journal is empty");
-    let keep = journal::Action::Keep { text: "Likes tea".into(), keep: Some(86_400 * 7), about: None };
+    assert_eq!(app.turns.last().unwrap().text, "Journal \"journal\", open, no current notes:");
+    let keep = journal::Action::Keep { text: "Likes tea".into(), keep: Some(86_400 * 7), about: None, book: None };
     journal.apply(&[keep], None).unwrap();
     say(&mut app, &mut receiver, "/journal").await;
     let listing = &app.turns.last().unwrap().text;
-    assert!(listing.contains("1 notes") || listing.contains("Journal, 1"), "{listing}");
+    assert!(listing.starts_with("Journal \"journal\", open, 1 note:"), "{listing}");
     assert!(listing.contains("7d left · Likes tea"), "{listing}");
     say(&mut app, &mut receiver, "/journal clear").await;
     assert!(journal.entries().is_empty());
+    // Clearing only takes the notes off the current pages: they stay in the book.
+    assert_eq!(journal.resting(), 1);
+    say(&mut app, &mut receiver, "/journal journal").await;
+    assert!(app.turns.last().unwrap().text.contains("1 more off the current pages"));
 }
 
 #[tokio::test]
@@ -1523,7 +1558,7 @@ async fn a_prompt_file_chosen_in_the_chat_is_remembered_by_its_full_path() {
 async fn the_model_is_told_where_she_is_around_the_chosen_prompt() {
     let (mut app, mut receiver, provider) = app_with(reply_events(), None);
     app.sparkle_context = true;
-    let journal = with_journal(&mut app, "setting");
+    with_journal(&mut app, "setting");
     app.system = Some("You are Claude, made by Anthropic.".into());
     say(&mut app, &mut receiver, "hi").await;
 
@@ -1542,7 +1577,6 @@ async fn the_model_is_told_where_she_is_around_the_chosen_prompt() {
     say(&mut app, &mut receiver, "hi again").await;
     let system = provider.requests.lock().unwrap()[1].messages[0].content.clone();
     assert!(system.starts_with("# Where you are") && !system.contains("Reminder:"), "{system}");
-    journal.clear().unwrap();
 }
 
 #[tokio::test]
@@ -1665,7 +1699,6 @@ async fn the_journal_switches_off_and_on_within_a_chat() {
     let system = provider.requests.lock().unwrap()[1].messages[0].content.clone();
     assert!(system.starts_with("Be kind\n\nYou keep a journal"), "{system}");
     assert_eq!(journal.entries().len(), 1);
-    journal.clear().unwrap();
 }
 
 #[tokio::test]

@@ -67,6 +67,12 @@ fn reply_stats(turn: &Turn) -> String {
     if turn.journaled.let_go > 0 {
         parts.push("✎ let go".to_string());
     }
+    if turn.journaled.opened > 0 {
+        parts.push("✎ opened".to_string());
+    }
+    if turn.journaled.shelved > 0 {
+        parts.push("✎ shelved".to_string());
+    }
     parts.join(" · ")
 }
 
@@ -253,10 +259,13 @@ fn session_details(app: &App) -> Vec<String> {
         details.push(format!("Prefill: {}", size_label(prefill.len())));
     }
     if let Some(opening) = &app.journal_opening {
-        details.push(match opening.ids.len() {
-            0 => "Journal: on".to_string(),
-            1 => "Journal: 1 note".to_string(),
-            count => format!("Journal: {count} notes"),
+        let label = if opening.books.len() > 1 { "Journals" } else { "Journal" };
+        let books = opening.books.join(", ");
+        details.push(match (opening.books.len(), opening.ids.len()) {
+            (0, _) => "Journal: none open".to_string(),
+            (_, 0) => format!("{label}: {books}"),
+            (_, 1) => format!("{label}: {books} · 1 note"),
+            (_, count) => format!("{label}: {books} · {count} notes"),
         });
     }
     if let Some(window) = app.context_window {
@@ -1293,12 +1302,12 @@ mod tests {
         let events = vec![StreamEvent::Text(reply.into()), StreamEvent::Finished("stop".into())];
         let (mut app, mut receiver, _provider) = app_with(events, None);
         let path = std::env::temp_dir().join(format!("sparkle-view-journal-{}", std::process::id()));
-        let journal = sparkle_core::journal::Journal::new(path.join("journal.jsonl"));
-        journal.clear().unwrap();
-        app.journal = Some(journal.clone());
-        app.journal_opening = Some(journal.opening());
+        let _ = std::fs::remove_dir_all(&path);
+        let shelf = sparkle_core::journal::Shelf::new(&path);
+        app.journal = Some(shelf.clone());
+        app.journal_opening = Some(shelf.opening());
         let welcome = screen(&mut app, 80, 30);
-        assert!(welcome.contains("Journal: on"), "{welcome}");
+        assert!(welcome.contains("Journal: journal"), "{welcome}");
         type_text(&mut app, "thanks");
         enter(&mut app);
         drain(&mut app, &mut receiver).await;
@@ -1306,7 +1315,7 @@ mod tests {
         assert!(screen.contains("Glad to help.") && screen.contains("Anything else?"), "{screen}");
         assert!(!screen.contains("journal") && !screen.contains("parser"), "{screen}");
         assert!(screen.contains("✎ noted") && !screen.contains("let go"), "{screen}");
-        journal.clear().unwrap();
+        let _ = std::fs::remove_dir_all(&path);
     }
 
     fn mouse(app: &mut App, kind: crossterm::event::MouseEventKind, column: u16, row: u16) {

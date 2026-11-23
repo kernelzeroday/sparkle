@@ -522,7 +522,11 @@ async fn run_chat(args: ChatArgs) -> Result<()> {
     let prompt_pack = Some(pack_for(&paths, &context.model));
     let show_reasoning = !thinking_hidden(args.hide_reasoning, &context);
     let show_thinking_file = Some(context.paths.show_thinking());
-    let journal_file = context.paths.journal();
+    let shelf = sparkle_core::journal::Shelf::open(context.paths.journals(), &context.paths.journal())
+        .unwrap_or_else(|error| {
+            eprintln!("warning: could not move the journal onto the shelf: {error}");
+            sparkle_core::journal::Shelf::new(context.paths.journals())
+        });
     let title = match &context.conversation_id {
         Some(id) => context.store.conversation_title(id)?,
         None => None,
@@ -572,7 +576,7 @@ async fn run_chat(args: ChatArgs) -> Result<()> {
         show_thinking_file,
         sparkle_context: settings.sparkle_context.unwrap_or(true),
         mouse: settings.mouse.unwrap_or(true),
-        journal: Some(sparkle_core::journal::Journal::new(journal_file)),
+        journal: Some(shelf),
         journal_on: !args.no_journal && settings.journal.unwrap_or(true),
         default_prompt_file,
     };
