@@ -414,6 +414,27 @@ fn model_command_switches_the_model() {
 }
 
 #[test]
+fn model_command_offers_tab_completion_and_a_menu() {
+    let harness = Harness::new();
+    let mut tui = Tui::open(&harness, &[]);
+    tui.send("/model mk2\t");
+    tui.wait_for("/model mock2");
+    tui.send("\r");
+    tui.wait_for("Switched to mock2");
+    tui.command("/model");
+    tui.wait_for("Models (2)");
+    tui.wait_for("Type to filter");
+    let shown = tui.screen();
+    assert!(shown.contains("mock2"), "{shown}");
+    assert!(shown.contains("mock-wire"), "{shown}");
+    tui.send("\x1b[A\r");
+    tui.wait_for("Switched to mock");
+    tui.ask(&harness, "hello");
+    assert_eq!(harness.last_body()["model"], "mock-wire");
+    tui.quit();
+}
+
+#[test]
 fn effort_command_and_shift_tab_change_the_request() {
     let harness = Harness::new();
     let mut tui = Tui::open(&harness, &[]);

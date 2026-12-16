@@ -1,6 +1,7 @@
 use super::*;
 use futures_util::future::BoxFuture;
 use futures_util::stream;
+use sparkle_core::config::ModelChoice;
 use sparkle_core::journal::Journal;
 use sparkle_core::{ChatRequest, EventStream, Result};
 use std::collections::VecDeque;
@@ -67,6 +68,39 @@ pub(crate) fn app_with(
     (app, receiver, provider)
 }
 
+fn app_with_models() -> App {
+    let (mut app, _receiver, provider) = app_with(Vec::new(), None);
+    app.models = vec![
+        ModelChoice {
+            id: "mock".into(),
+            wire_name: "mock-wire".into(),
+            api_base: "http://127.0.0.1:1/v1".into(),
+            aliases: vec!["mk".into()],
+        },
+        ModelChoice {
+            id: "mock2".into(),
+            wire_name: "mock2-wire".into(),
+            api_base: "http://127.0.0.1:2/v1".into(),
+            aliases: vec!["mk2".into()],
+        },
+    ];
+    let target = provider.clone();
+    app.resolver = Box::new(move |name| {
+        let (id, wire_name) = match name {
+            "mock" | "mk" => ("mock", "mock-wire"),
+            "mock2" | "mk2" => ("mock2", "mock2-wire"),
+            _ => return Err(format!("unknown model {name}")),
+        };
+        Ok(ResolvedModel {
+            id: id.into(),
+            wire_name: wire_name.into(),
+            provider: target.clone(),
+            prompt_pack: None,
+        })
+    });
+    app
+}
+
 fn session_with(
     provider: Arc<FakeProvider>,
     store: Option<Store>,
@@ -81,6 +115,7 @@ fn session_with(
             prompt_pack: None,
         },
         resolver: Box::new(|name| Err(format!("unknown model {name}"))),
+        models: Vec::new(),
         system: None,
         persona: None,
         options: Options::default(),
@@ -261,6 +296,64 @@ async fn editing_after_tab_starts_a_new_completion() {
     press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
     assert_eq!(app.input.lines().join(""), "/ef");
     assert_eq!(tab(&mut app), "/effort ");
+}
+
+#[tokio::test]
+async fn model_command_opens_a_menu_and_switches() {
+    let mut app = app_with_models();
+    type_text(&mut app, "/model");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.model_picker.is_some());
+    assert_eq!(
+        app.model_picker.as_ref().unwrap().selected().map(|model| model.id.as_str()),
+        Some("mock")
+    );
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.model_picker.is_none());
+    assert_eq!((app.model.as_str(), app.wire_model.as_str()), ("mock2", "mock2-wire"));
+    assert_eq!(app.notice.as_deref(), Some("Switched to mock2"));
+}
+
+#[tokio::test]
+async fn model_menu_filters_and_closes_on_escape() {
+    let mut app = app_with_models();
+    type_text(&mut app, "/model");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    for character in "mk2".chars() {
+        press(&mut app, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    assert_eq!(
+        app.model_picker.as_ref().unwrap().selected().map(|model| model.id.as_str()),
+        Some("mock2")
+    );
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.model, "mock2");
+
+    type_text(&mut app, "/model");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.model_picker.is_some());
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.model_picker.is_none());
+}
+
+#[tokio::test]
+async fn tab_completes_model_names_after_model_command() {
+    let mut app = app_with_models();
+    type_text(&mut app, "/model mk2");
+    assert_eq!(tab(&mut app), "/model mock2");
+
+    let mut app = app_with_models();
+    type_text(&mut app, "/model m");
+    assert_eq!(tab(&mut app), "/model mock");
+    assert_eq!(tab(&mut app), "/model mock");
+    assert_eq!(tab(&mut app), "/model mock2");
+
+    let mut app = app_with_models();
+    type_text(&mut app, "/model zz");
+    assert_eq!(tab(&mut app), "/model zz");
+    assert!(app.notice.as_deref().unwrap().contains("No model starts with zz"));
+    assert!(app.model_completion.is_none());
 }
 
 #[tokio::test]

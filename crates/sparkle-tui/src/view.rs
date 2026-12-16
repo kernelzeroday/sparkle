@@ -17,7 +17,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::anim;
 use crate::app::{App, COMMANDS, Phase, Turn, matching_commands};
 use crate::markdown::{self, wrap_spans};
-use crate::picker::{Entry, Picker};
+use crate::picker::{Entry, ModelPicker, Picker};
 use crate::theme::{Icons, Theme};
 
 pub(crate) const MAX_CONTENT_WIDTH: u16 = 110;
@@ -594,6 +594,28 @@ fn activity_line(app: &App) -> Line<'static> {
         }
         return Line::from(spans);
     }
+    if let Some(typed) = app.typing_model_argument() {
+        let cycling = app.model_completion.as_ref().filter(|state| state.current == typed);
+        let seed = cycling.map_or(typed, |state| state.typed.as_str());
+        let matches = app.matching_models(seed);
+        if !matches.is_empty() {
+            let mut spans = vec![Span::raw(" ")];
+            for (index, name) in matches.iter().enumerate() {
+                if index > 0 {
+                    spans.push(Span::raw("  "));
+                }
+                let selected =
+                    cycling.is_some_and(|state| state.current.as_str() == *name);
+                let style = if selected {
+                    Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    muted
+                };
+                spans.push(Span::styled((*name).to_string(), style));
+            }
+            return Line::from(spans);
+        }
+    }
     if let Some((fit, warning)) = app.context_warning() {
         let style = Style::new().fg(fit_color(fit, theme));
         return Line::from(Span::styled(format!(" {} {warning}", app.icons.error), style));
@@ -702,6 +724,9 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     frame.render_widget(Paragraph::new(status_line(app, status.width)), status);
     if let Some(picker) = &app.picker {
         draw_picker(frame, app, picker);
+    }
+    if let Some(menu) = &app.model_picker {
+        draw_model_picker(frame, app, menu);
     }
     let buffer = frame.buffer_mut();
     // Keep the screen as drawn, before highlighting, so a selection reads the real text.
@@ -885,6 +910,111 @@ fn picker_keys(picker: &Picker, theme: &Theme) -> Line<'static> {
     Line::from(Span::styled(keys, Style::new().fg(theme.faint)))
 }
 
+const MODEL_MIN: (u16, u16) = (30, 8);
+
+fn draw_model_picker(frame: &mut Frame<'_>, app: &App, menu: &ModelPicker) {
+    let theme = &app.theme;
+    let screen = frame.area();
+    if screen.width < MODEL_MIN.0 || screen.height < MODEL_MIN.1 {
+        return;
+    }
+    let width = screen.width.saturating_sub(4).min(96);
+    let height = screen.height.saturating_sub(2).min(24);
+    let area = Rect {
+        x: screen.x + (screen.width - width) / 2,
+        y: screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    };
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme.accent))
+        .title(Span::styled(
+            format!(" Models ({}) ", menu.visible().len()),
+            Style::new().fg(theme.accent),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+
+    let [search, list, detail, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    let search_line = if menu.filter().is_empty() {
+        Line::from(Span::styled("Type to filter", Style::new().fg(theme.faint)))
+    } else {
+        Line::from(vec![
+            Span::styled("Filter: ", Style::new().fg(theme.heading)),
+            Span::styled(format!("{}▏", menu.filter()), Style::new().fg(theme.text)),
+        ])
+    };
+    frame.render_widget(Paragraph::new(search_line), search);
+
+    let visible = menu.visible();
+    let rows = usize::from(list.height);
+    let first = menu.cursor.saturating_sub(rows / 2).min(visible.len().saturating_sub(rows));
+    let lines: Vec<Line<'static>> = visible
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(rows)
+        .map(|(position, &index)| {
+            let model = menu.model(index);
+            let selected = position == menu.cursor;
+            let active = model.id == app.model;
+            let background = if selected { Style::new().bg(theme.code_bg) } else { Style::new() };
+            let pointer = if selected { app.icons.collapsed } else { " " };
+            let mark = if active { app.icons.active } else { " " };
+            let wire = if model.wire_name == model.id {
+                String::new()
+            } else {
+                format!(" → {}", model.wire_name)
+            };
+            let aliases = if model.aliases.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", model.aliases.join(", "))
+            };
+            let name_style = if selected {
+                background.fg(theme.text).add_modifier(Modifier::BOLD)
+            } else {
+                background.fg(theme.muted)
+            };
+            Line::from(vec![
+                Span::styled(format!("{pointer}{mark} "), background.fg(theme.accent)),
+                Span::styled(format!("{}{wire}{aliases}", model.id), name_style),
+            ])
+        })
+        .collect();
+    if lines.is_empty() {
+        let empty = Span::styled("No models match", Style::new().fg(theme.muted));
+        frame.render_widget(Paragraph::new(Line::from(empty)), list);
+    } else {
+        frame.render_widget(Paragraph::new(lines), list);
+    }
+
+    let detail_line = match menu.selected() {
+        Some(model) => {
+            let mut facts = vec![format!("wire: {}", model.wire_name)];
+            if !model.aliases.is_empty() {
+                facts.push(format!("aliases: {}", model.aliases.join(", ")));
+            }
+            facts.push(model.api_base.clone());
+            Line::from(Span::styled(facts.join(" · "), Style::new().fg(theme.muted)))
+        }
+        None => Line::default(),
+    };
+    frame.render_widget(Paragraph::new(detail_line), detail);
+    let hint = "↑↓ move · type to filter · enter switch · esc close";
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(hint, Style::new().fg(theme.faint)))), keys);
+}
+
 fn draw_picker(frame: &mut Frame<'_>, app: &App, picker: &Picker) {
     let theme = &app.theme;
     let screen = frame.area();
@@ -1003,6 +1133,7 @@ mod tests {
     use super::*;
     use crate::app::tests::{app_with, drain, reply_events, type_text};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use sparkle_core::config::ModelChoice;
     use sparkle_core::{PromptProgress, StreamEvent};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1623,5 +1754,59 @@ mod tests {
         type_text(&mut app, "/e");
         let screen = screen(&mut app, 80, 24);
         assert!(screen.contains("/effort  /edit"), "{screen}");
+    }
+
+    fn model_choices() -> Vec<ModelChoice> {
+        vec![
+            ModelChoice {
+                id: "mock".into(),
+                wire_name: "mock-wire".into(),
+                api_base: "http://127.0.0.1:1/v1".into(),
+                aliases: vec!["mk".into()],
+            },
+            ModelChoice {
+                id: "mock2".into(),
+                wire_name: "mock2-wire".into(),
+                api_base: "http://127.0.0.1:2/v1".into(),
+                aliases: vec!["mk2".into()],
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn typing_a_model_argument_suggests_matching_models() {
+        let (mut app, _receiver, _provider) = app_with(Vec::new(), None);
+        app.models = model_choices();
+        type_text(&mut app, "/model m");
+        let shown = screen(&mut app, 80, 24);
+        assert!(shown.contains("mock  mock2"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn the_model_menu_lists_models_aliases_and_detail() {
+        let (mut app, _receiver, _provider) = app_with(Vec::new(), None);
+        app.models = model_choices();
+        type_text(&mut app, "/model");
+        enter(&mut app);
+        assert!(app.model_picker.is_some());
+        let shown = screen(&mut app, 90, 24);
+        for expected in ["Models (2)", "mock2", "wire: mock-wire", "aliases: mk"] {
+            assert!(shown.contains(expected), "{expected}: {shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_model_menu_filters_and_handles_empty_matches() {
+        let (mut app, _receiver, _provider) = app_with(Vec::new(), None);
+        app.models = model_choices();
+        type_text(&mut app, "/model");
+        enter(&mut app);
+        filter(&mut app, "mk2");
+        let shown = screen(&mut app, 90, 24);
+        assert!(shown.contains("Filter: mk2"), "{shown}");
+        assert!(shown.contains("mock2"), "{shown}");
+        filter(&mut app, "zz");
+        let shown = screen(&mut app, 90, 24);
+        assert!(shown.contains("No models match"), "{shown}");
     }
 }

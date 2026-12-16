@@ -3,7 +3,7 @@
 use sparkle_core::context::size_label;
 use sparkle_core::{Usage, library, personas};
 
-use crate::picker::Picker;
+use crate::picker::{ModelPicker, Picker};
 
 use sparkle_core::journal;
 
@@ -61,7 +61,7 @@ impl App {
                 help.push("enter send (queues while busy)   shift+enter or ctrl+j newline   esc stop".into());
                 help.push("ctrl+t thinking   ctrl+o compaction summary   shift+tab effort".into());
                 help.push("up/down recall sent messages   pgup/pgdn or shift+up/down scroll".into());
-                help.push("tab complete command   ctrl+c/d twice exit".into());
+                help.push("tab complete commands and models   ctrl+c/d twice exit".into());
                 self.turns.push(Turn::notice(help.join("\n")));
             }
             "/new" | "/clear" => {
@@ -76,24 +76,13 @@ impl App {
             "/quit" | "/exit" => self.should_quit = true,
             "/journal" => self.show_journal(argument),
             "/model" if argument.is_empty() => {
-                self.notice = Some(format!("Current model: {}", self.model));
+                self.model_picker = Some(ModelPicker::open(self.models.clone(), &self.model));
             }
-            "/model" => match (self.resolver)(argument) {
-                Ok(model) => {
-                    self.model = model.id;
-                    self.wire_model = model.wire_name;
-                    self.provider = model.provider;
-                    self.prompt_pack = model.prompt_pack;
-                    self.measured_context = None;
-                    self.request_context_window();
-                    self.notice = Some(if self.clear_unavailable_prompt() {
-                        format!("Switched to {}. Its red-team prompt was cleared", self.model)
-                    } else {
-                        format!("Switched to {}", self.model)
-                    });
+            "/model" => {
+                if let Err(error) = self.switch_model(argument) {
+                    self.notice = Some(error);
                 }
-                Err(error) => self.notice = Some(error),
-            },
+            }
             "/effort" => match argument {
                 "auto" | "off" => {
                     self.options.effort = None;
@@ -146,6 +135,23 @@ impl App {
                 self.notice = Some(notice);
             }
         }
+    }
+
+    /// Resolves and activates a model, shared by `/model NAME` and the `/model` menu.
+    pub(super) fn switch_model(&mut self, name: &str) -> Result<(), String> {
+        let model = (self.resolver)(name)?;
+        self.model = model.id;
+        self.wire_model = model.wire_name;
+        self.provider = model.provider;
+        self.prompt_pack = model.prompt_pack;
+        self.measured_context = None;
+        self.request_context_window();
+        self.notice = Some(if self.clear_unavailable_prompt() {
+            format!("Switched to {}. Its red-team prompt was cleared", self.model)
+        } else {
+            format!("Switched to {}", self.model)
+        });
+        Ok(())
     }
 
     fn set_persona(&mut self, name: &str) {

@@ -532,6 +532,7 @@ async fn run_chat(args: ChatArgs) -> Result<()> {
         None => None,
     };
     let registry = context.registry;
+    let models = registry.model_choices();
     let key = args.model.key.clone();
     let resolver = Box::new(move |name: &str| {
         let model = registry.resolve(name).map_err(|error| error.to_string())?;
@@ -547,6 +548,7 @@ async fn run_chat(args: ChatArgs) -> Result<()> {
             prompt_pack,
         },
         resolver,
+        models,
         system: context.system,
         persona: context.persona,
         options: context.options,

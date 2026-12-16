@@ -159,6 +159,15 @@ pub struct ModelEntry {
     pub aliases: Vec<String>,
 }
 
+/// A configured model as shown in the `/model` menu and used for autocomplete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub id: String,
+    pub wire_name: String,
+    pub api_base: String,
+    pub aliases: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct Registry {
     pub settings: Settings,
@@ -289,6 +298,29 @@ impl Registry {
     pub fn provider(&self, model: &ModelEntry, explicit_key: Option<&str>) -> Arc<dyn Provider> {
         Arc::new(OpenAiCompat::new(model.api_base.clone(), self.api_key(model, explicit_key)))
     }
+
+    /// The configured models with their aliases, including global llm aliases that resolve to them.
+    pub fn model_choices(&self) -> Vec<ModelChoice> {
+        self.models
+            .iter()
+            .map(|model| {
+                let mut aliases = model.aliases.clone();
+                for (alias, target) in &self.aliases {
+                    if (target == &model.id || model.aliases.contains(target))
+                        && !aliases.contains(alias)
+                    {
+                        aliases.push(alias.clone());
+                    }
+                }
+                ModelChoice {
+                    id: model.id.clone(),
+                    wire_name: model.wire_name.clone(),
+                    api_base: model.api_base.clone(),
+                    aliases,
+                }
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -333,5 +365,14 @@ mod tests {
         assert_eq!(registry.api_key(&model, None).as_deref(), Some("stored"));
         assert_eq!(registry.api_key(&model, Some("home")).as_deref(), Some("stored"));
         assert_eq!(registry.api_key(&model, Some("literal")).as_deref(), Some("literal"));
+    }
+
+    #[test]
+    fn choices_include_model_and_global_aliases() {
+        let registry = registry();
+        let choices = registry.model_choices();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].id, "bonsai");
+        assert_eq!(choices[0].aliases, ["b", "fast"]);
     }
 }

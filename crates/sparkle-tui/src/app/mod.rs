@@ -3,6 +3,7 @@
 mod commands;
 mod attach;
 mod compaction;
+mod models;
 mod picker;
 mod stream;
 #[cfg(test)]
@@ -19,6 +20,7 @@ use ratatui::buffer::Buffer;
 use unicode_width::UnicodeWidthStr;
 use futures_util::StreamExt;
 use sparkle_core::compact;
+use sparkle_core::config::ModelChoice;
 use sparkle_core::context::{self, Fit, estimate_tokens};
 use sparkle_core::digest;
 use sparkle_core::journal::{self, Opening, Shelf};
@@ -35,14 +37,14 @@ use ratatui_textarea::{TextArea, WrapMode};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
-use crate::picker::Picker;
+use crate::picker::{ModelPicker, Picker};
 use crate::selection::{Point, Screen, Selection};
 use crate::theme::{Icons, Theme};
 
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "Show commands and keys"),
     ("/new", "Start a new conversation"),
-    ("/model", "Switch model: /model NAME"),
+    ("/model", "Switch model: /model [NAME]"),
     ("/effort", "Set reasoning: /effort low|medium|high|auto"),
     ("/persona", "Use a built-in persona: /persona NAME|off"),
     ("/prompts", "Browse system prompts: /prompts [NAME|off|default|file]"),
@@ -131,6 +133,8 @@ pub type Resolver = Box<dyn Fn(&str) -> Result<ResolvedModel, String> + Send>;
 pub struct ChatSession {
     pub model: ResolvedModel,
     pub resolver: Resolver,
+    /// The configured models offered by `/model` and its menu.
+    pub models: Vec<ModelChoice>,
     pub system: Option<String>,
     pub persona: Option<String>,
     pub options: Options,
@@ -474,6 +478,8 @@ pub struct App {
     wire_model: String,
     provider: Arc<dyn Provider>,
     resolver: Resolver,
+    /// The configured models offered by `/model` and its menu.
+    pub models: Vec<ModelChoice>,
     pub system: Option<String>,
     pub persona: Option<String>,
     pub options: Options,
@@ -521,8 +527,12 @@ pub struct App {
     pub should_quit: bool,
     pub action: Option<Action>,
     pub completion: Option<Completion>,
+    /// Progress through model names matching what was typed after `/model `.
+    pub model_completion: Option<Completion>,
     /// The `/prompts` browser, while it is open.
     pub picker: Option<Picker>,
+    /// The `/model` menu, while it is open.
+    pub model_picker: Option<ModelPicker>,
     pub warn_percent: u8,
     /// The saved default system prompt.
     pub default_prompt: Option<String>,
@@ -638,6 +648,7 @@ impl App {
             wire_model: session.model.wire_name,
             provider: session.model.provider,
             resolver: session.resolver,
+            models: session.models,
             system,
             persona: session.persona,
             options: session.options,
@@ -673,7 +684,9 @@ impl App {
             should_quit: false,
             action: None,
             completion: None,
+            model_completion: None,
             picker: None,
+            model_picker: None,
             warn_percent: session.warn_percent,
             default_prompt,
             default_prompt_file: session.default_prompt_file,
@@ -722,7 +735,11 @@ impl App {
 
     /// Whether the screen changes on its own and needs the frame ticker.
     pub fn animating(&self) -> bool {
-        self.busy() || (self.animations && self.turns.is_empty() && self.picker.is_none())
+        self.busy()
+            || (self.animations
+                && self.turns.is_empty()
+                && self.picker.is_none()
+                && self.model_picker.is_none())
     }
 
     /// Asks the current provider for its context size in the background.
@@ -827,10 +844,14 @@ impl App {
                 Some(Picker { path: Some(path), .. }) => path.push_str(text.trim()),
                 Some(picker) => picker.push_filter(text.trim()),
                 None => {
-                    if let Some(offer) = self.offer.take() {
-                        self.answer_offer(offer, false);
+                    if let Some(menu) = &mut self.model_picker {
+                        menu.push_filter(text.trim());
+                    } else {
+                        if let Some(offer) = self.offer.take() {
+                            self.answer_offer(offer, false);
+                        }
+                        self.input.insert_str(text);
                     }
-                    self.input.insert_str(text);
                 }
             },
             Event::Mouse(mouse) => {
@@ -838,7 +859,11 @@ impl App {
                 match mouse.kind {
                     MouseEventKind::ScrollUp => self.on_wheel(-1),
                     MouseEventKind::ScrollDown => self.on_wheel(1),
-                    MouseEventKind::Down(MouseButton::Left) if self.picker.is_none() => self.press(at),
+                    MouseEventKind::Down(MouseButton::Left)
+                        if self.picker.is_none() && self.model_picker.is_none() =>
+                    {
+                        self.press(at)
+                    }
                     MouseEventKind::Drag(MouseButton::Left) if self.selection.is_some() => {
                         if let Some(selection) = &mut self.selection {
                             selection.head = at;
@@ -920,6 +945,10 @@ impl App {
             picker.move_by(direction);
             return;
         }
+        if let Some(menu) = &mut self.model_picker {
+            menu.move_by(direction);
+            return;
+        }
         self.scroll = match direction {
             up if up < 0 => self.scroll.saturating_add(WHEEL_LINES),
             _ => self.scroll.saturating_sub(WHEEL_LINES),
@@ -964,6 +993,10 @@ impl App {
             self.on_picker_key(key);
             return;
         }
+        if self.model_picker.is_some() {
+            self.on_model_picker_key(key);
+            return;
+        }
         if let Some(offer) = self.offer.take() {
             self.answer_offer(offer, key.code == KeyCode::Enter);
             return;
@@ -995,6 +1028,7 @@ impl App {
             KeyCode::Char('j') if control => self.input.insert_newline(),
             KeyCode::BackTab => self.cycle_effort(),
             KeyCode::Tab if self.typing_command().is_some() => self.complete_command(),
+            KeyCode::Tab if self.typing_model_argument().is_some() => self.complete_model_argument(),
             KeyCode::Tab if self.typing_attach_path().is_some() => self.complete_attach_path(),
             KeyCode::Esc if self.busy() => self.cancel(),
             KeyCode::Enter if key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {

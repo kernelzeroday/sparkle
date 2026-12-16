@@ -61,6 +61,10 @@ terminal. Output that is piped or redirected is never wrapped.
 Commands: `/help`, `/new`, `/model`, `/effort`, `/persona`, `/prompts`, `/system`, `/prefill`,
 `/attach`, `/retry`, `/edit`, `/compact`, `/journal`, `/quit`.
 
+`/model` alone opens a menu of the configured models, with type-to-filter and the active model
+marked; enter switches to the highlighted model and esc closes it. `/model NAME` switches directly,
+and tab completes model IDs and aliases after `/model `.
+
 `/attach PATH` (or `/load PATH`) adds a file to your next message; tab completes the path. Text
 files go in as a named block, and images, PDFs and audio as attachments. `/attach` alone lists what
 is attached and `/attach clear` drops it.

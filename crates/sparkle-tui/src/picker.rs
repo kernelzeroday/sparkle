@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use sparkle_core::config::ModelChoice;
 use sparkle_core::library::{self, PromptPack};
 use sparkle_core::personas;
 
@@ -215,6 +216,85 @@ impl Picker {
         let count = self.collections.len() as isize + 1;
         self.collection = (self.collection as isize + delta).rem_euclid(count) as usize;
         self.update_rows();
+    }
+
+    pub fn push_filter(&mut self, text: &str) {
+        self.filter.push_str(text);
+        self.update_rows();
+    }
+
+    pub fn pop_filter(&mut self) {
+        self.filter.pop();
+        self.update_rows();
+    }
+}
+
+/// The `/model` menu: configured models with type-to-filter and a mark on the active one.
+pub struct ModelPicker {
+    models: Vec<ModelChoice>,
+    filter: String,
+    pub cursor: usize,
+    rows: Vec<usize>,
+}
+
+impl ModelPicker {
+    /// Opens with the cursor on the active model, when it is in the list.
+    pub fn open(models: Vec<ModelChoice>, active: &str) -> Self {
+        let mut picker = Self { models, filter: String::new(), cursor: 0, rows: Vec::new() };
+        picker.update_rows();
+        if let Some(position) =
+            picker.rows.iter().position(|&index| picker.models[index].id == active)
+        {
+            picker.cursor = position;
+        }
+        picker
+    }
+
+    fn update_rows(&mut self) {
+        let words: Vec<String> =
+            self.filter.to_lowercase().split_whitespace().map(str::to_string).collect();
+        self.rows = self
+            .models
+            .iter()
+            .enumerate()
+            .filter(|(_, model)| {
+                let search = format!(
+                    "{} {} {}",
+                    model.id,
+                    model.wire_name,
+                    model.aliases.join(" ")
+                )
+                .to_lowercase();
+                words.iter().all(|word| search.contains(word))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        self.cursor = 0;
+    }
+
+    pub fn visible(&self) -> &[usize] {
+        &self.rows
+    }
+
+    pub fn model(&self, index: usize) -> &ModelChoice {
+        &self.models[index]
+    }
+
+    pub fn models(&self) -> &[ModelChoice] {
+        &self.models
+    }
+
+    pub fn selected(&self) -> Option<&ModelChoice> {
+        self.rows.get(self.cursor).map(|&index| &self.models[index])
+    }
+
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    pub fn move_by(&mut self, delta: isize) {
+        let last = self.rows.len().saturating_sub(1);
+        self.cursor = self.cursor.saturating_add_signed(delta).min(last);
     }
 
     pub fn push_filter(&mut self, text: &str) {
